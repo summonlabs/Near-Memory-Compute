@@ -83,6 +83,8 @@ inline std::vector<EligibilityReasonDetail> hard_filter(const HardFilterInput& i
   // Data currency and reachability.
   if (!in.data->present) reasons.push_back({EligibilityReason::DATA_UNREACHABLE, "data not present in domain"});
   if (!in.data->current) reasons.push_back({EligibilityReason::DATA_STALE, "data not current"});
+  if (!in.data->dynamic_current)
+    reasons.push_back({EligibilityReason::DATA_STALE, "data evidence requires revalidation"});
   if (in.data->dataset_generation != in.op->dataset_generation)
     reasons.push_back({EligibilityReason::DATA_WRONG_GENERATION, "data generation does not match operation"});
   if (!in.data->reachable) reasons.push_back({EligibilityReason::DATA_UNREACHABLE, "data not reachable from target"});

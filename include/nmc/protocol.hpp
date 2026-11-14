@@ -242,14 +242,17 @@ inline std::optional<RegisterTargetMsg> decode_register_target(ByteReader& r) {
   m.target = NearMemoryTargetId(a); m.generation = NearMemoryTargetGeneration(b);
   std::uint16_t p=0,k=0; if (!r.read_u16(p) || !r.read_u16(k)) return std::nullopt;
   m.provider = static_cast<ProviderKind>(p); m.kind = static_cast<TargetKind>(k);
+  if (!valid_enum(m.provider) || !valid_enum(m.kind)) return std::nullopt;
   std::uint8_t syn=0; if (!r.read_u8(syn) || !r.read_string(m.name)) return std::nullopt;
   m.synthetic = syn != 0;
-  if (!r.read_u64(nops)) return std::nullopt;
-  for (std::uint64_t i=0;i<nops && i<64;++i){ std::uint16_t o=0; if(!r.read_u16(o)) return std::nullopt; m.ops.push_back(static_cast<OperationClass>(o)); }
-  if (!r.read_u64(ndts)) return std::nullopt;
-  for (std::uint64_t i=0;i<ndts && i<64;++i){ std::uint16_t o=0; if(!r.read_u16(o)) return std::nullopt; m.data_types.push_back(static_cast<DataType>(o)); }
-  if (!r.read_u64(nlayouts)) return std::nullopt;
-  for (std::uint64_t i=0;i<nlayouts && i<64;++i){ std::uint16_t o=0; if(!r.read_u16(o)) return std::nullopt; m.layouts.push_back(static_cast<Layout>(o)); }
+  // A count above the bound is malformed: never read part of a list and parse the rest of it
+  // as the following fields.
+  if (!r.read_u64(nops) || nops > 64) return std::nullopt;
+  for (std::uint64_t i=0;i<nops;++i){ std::uint16_t o=0; if(!r.read_u16(o)) return std::nullopt; m.ops.push_back(static_cast<OperationClass>(o)); if (!valid_enum(m.ops.back())) return std::nullopt; }
+  if (!r.read_u64(ndts) || ndts > 64) return std::nullopt;
+  for (std::uint64_t i=0;i<ndts;++i){ std::uint16_t o=0; if(!r.read_u16(o)) return std::nullopt; m.data_types.push_back(static_cast<DataType>(o)); if (!valid_enum(m.data_types.back())) return std::nullopt; }
+  if (!r.read_u64(nlayouts) || nlayouts > 64) return std::nullopt;
+  for (std::uint64_t i=0;i<nlayouts;++i){ std::uint16_t o=0; if(!r.read_u16(o)) return std::nullopt; m.layouts.push_back(static_cast<Layout>(o)); if (!valid_enum(m.layouts.back())) return std::nullopt; }
   if (!r.read_u64(m.max_input_bytes) || !r.read_u64(m.alignment) || !r.read_u32(m.concurrency)) return std::nullopt;
   std::uint64_t ws=0,ob=0; if(!r.read_u64(ws)||!r.read_u64(ob)) return std::nullopt;
   m.workspace = ws; m.owner_boot = WorkerBootId(ob);
@@ -266,8 +269,8 @@ inline std::optional<CapabilityMsg> decode_capability(ByteReader& r) {
   CapabilityMsg m; std::uint64_t a=0,b=0;
   if (!r.read_u64(a) || !r.read_u64(b)) return std::nullopt;
   m.target = NearMemoryTargetId(a); m.generation = CapabilityGeneration(b);
-  std::uint64_t n=0; if(!r.read_u64(n)) return std::nullopt;
-  for (std::uint64_t i=0;i<n && i<1024;++i){ CapabilityEntryWire e; std::uint16_t s=0; if(!r.read_string(e.key)||!r.read_u16(s)) return std::nullopt; e.state=static_cast<CapabilityState>(s); m.entries.push_back(std::move(e)); }
+  std::uint64_t n=0; if(!r.read_u64(n) || n > 1024) return std::nullopt;
+  for (std::uint64_t i=0;i<n;++i){ CapabilityEntryWire e; std::uint16_t s=0; if(!r.read_string(e.key)||!r.read_u16(s)) return std::nullopt; e.state=static_cast<CapabilityState>(s); if (!valid_enum(e.state)) return std::nullopt; m.entries.push_back(std::move(e)); }
   std::uint64_t eg=0; if(!r.read_u64(eg)) return std::nullopt; m.evidence_generation = EvidenceGeneration(eg);
   std::uint64_t pb=0; if(!r.read_u64(pb)) return std::nullopt; m.publisher = WorkerBootId(pb);
   return m;
@@ -301,6 +304,7 @@ inline std::optional<HeartbeatMsg> decode_heartbeat(ByteReader& r) {
   HeartbeatMsg m; std::uint64_t t=0; std::uint16_t lc=0; std::uint8_t re=0;
   if (!r.read_u64(t) || !r.read_u16(lc) || !r.read_u8(re)) return std::nullopt;
   m.target = NearMemoryTargetId(t); m.lifecycle = static_cast<TargetLifecycle>(lc); m.reachable = re != 0;
+  if (!valid_enum(m.lifecycle)) return std::nullopt;
   if (!r.read_u64(m.queue_depth) || !r.read_u64(m.latency_ns) || !r.read_u64(m.throughput_bps) || !r.read_f64(m.confidence)) return std::nullopt;
   return m;
 }
@@ -456,6 +460,10 @@ inline std::optional<OperationSpec> decode_operation_fields(ByteReader& r) {
     if (!r.read_u64(v)) return std::nullopt; op.program_generation = ProgramGeneration(v);
   }
   if (!r.read_string(op.description)) return std::nullopt;
+  // Out-of-range enumerators are malformed (persistence could not reload them).
+  if (!valid_enum(op.op_class) || !valid_enum(op.shape.data_type) || !valid_enum(op.shape.layout) ||
+      !valid_enum(op.output_data_type) || !valid_enum(op.integrity) || !valid_enum(op.retry_class))
+    return std::nullopt;
   return op;
 }
 

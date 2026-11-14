@@ -15,7 +15,36 @@ constexpr std::uint64_t kDefaultConventionalBandwidthBps = 40'000'000'000ull;
 constexpr std::uint64_t kDefaultConventionalLatencyNs = 50'000ull;
 constexpr std::uint64_t kMaxSamplePayload = 16 * 1024;      // 16 KiB representative input
 constexpr std::size_t kMaxPersistCount = 4096;
-constexpr std::size_t kMaxPersistHistory = 256;
+constexpr std::size_t kMaxPersistList = 64;    // per-record list bound (ops, data types, ...)
+
+// Terminal plan states: nothing moves a plan out of them.
+bool plan_terminal(ExecutionLifecycle l) {
+  return l == ExecutionLifecycle::COMMITTED || l == ExecutionLifecycle::FAILED ||
+         l == ExecutionLifecycle::CANCELLED || l == ExecutionLifecycle::SUPERSEDED ||
+         l == ExecutionLifecycle::FENCED || l == ExecutionLifecycle::OUTCOME_UNKNOWN;
+}
+
+// Returns a plan's admission (slot and workspace) to its target, exactly once.
+void release_admission(RuntimeState& st, ExecutionPlan& plan) {
+  auto rs = st.reservations.find(plan.target);
+  if (rs != st.reservations.end()) {
+    rs->second.reserved_slots -= std::min(rs->second.reserved_slots, plan.reserved_slots);
+    rs->second.reserved_workspace -= std::min(rs->second.reserved_workspace, plan.reserved_workspace);
+  }
+  plan.reserved_slots = 0;
+  plan.reserved_workspace = 0;
+}
+
+// Ends a non-terminal plan when its authority is revoked: work that may already be running
+// becomes OUTCOME_UNKNOWN, anything else `otherwise`. Its admission is returned.
+void end_plan(RuntimeState& st, ExecutionPlan& plan, ExecutionLifecycle otherwise) {
+  plan.lifecycle = (plan.lifecycle == ExecutionLifecycle::DISPATCHED ||
+                    plan.lifecycle == ExecutionLifecycle::RUNNING ||
+                    plan.lifecycle == ExecutionLifecycle::VERIFYING)
+                       ? ExecutionLifecycle::OUTCOME_UNKNOWN
+                       : otherwise;
+  release_admission(st, plan);
+}
 
 // Deterministic representative payload derived from the operation identity. The SYNTHETIC
 // engine operates on this bounded representative buffer; logical input_bytes drives economics.
@@ -110,13 +139,7 @@ void Coordinator::advance_epoch() {
   }
   for (auto& [pid, plan] : st_.plans) {
     (void)pid;
-    if (plan.lifecycle != ExecutionLifecycle::COMMITTED) {
-      plan.lifecycle = (plan.lifecycle == ExecutionLifecycle::DISPATCHED ||
-                        plan.lifecycle == ExecutionLifecycle::RUNNING ||
-                        plan.lifecycle == ExecutionLifecycle::VERIFYING)
-                           ? ExecutionLifecycle::OUTCOME_UNKNOWN
-                           : ExecutionLifecycle::SUPERSEDED;
-    }
+    if (!plan_terminal(plan.lifecycle)) end_plan(st_, plan, ExecutionLifecycle::SUPERSEDED);
   }
   rebuild_active_plans_locked();
 }
@@ -184,6 +207,9 @@ Result<void> Coordinator::bind_worker_session(const WorkerId& w, const WorkerBoo
 Result<void> Coordinator::apply_register_target(const RegisterTargetMsg& msg) {
   std::lock_guard<std::mutex> lk(mu_);
   if (msg.target.is_null() || msg.generation.is_null()) return make_error("E_ID_NULL", "null target identity");
+  const auto existing = st_.targets.find(msg.target);
+  if (existing != st_.targets.end() && msg.generation <= existing->second.generation)
+    return make_error("E_STALE_GENERATION", "target registration does not advance the target generation");
   TargetDefinition def;
   def.id = msg.target;
   def.generation = msg.generation;
@@ -265,7 +291,13 @@ Result<void> Coordinator::apply_heartbeat(const HeartbeatMsg& msg) {
   // A terminal target cannot be resurrected by a heartbeat.
   if (rt.lifecycle == TargetLifecycle::RETIRED || rt.lifecycle == TargetLifecycle::FAILED)
     return make_error("E_TARGET_TERMINAL", "target is terminal; heartbeat ignored");
-  rt.lifecycle = msg.lifecycle;
+  // A drain is the coordinator's decision: a heartbeat may report a draining target offline,
+  // failed or retired, but cannot return it to service.
+  const bool keeps_drain = rt.lifecycle == TargetLifecycle::DRAINING &&
+                           msg.lifecycle != TargetLifecycle::OFFLINE &&
+                           msg.lifecycle != TargetLifecycle::FAILED &&
+                           msg.lifecycle != TargetLifecycle::RETIRED;
+  if (!keeps_drain) rt.lifecycle = msg.lifecycle;
   rt.reachable = msg.reachable;
   rt.current_queue_depth = msg.queue_depth;
   rt.performance.latency_ns = msg.latency_ns;
@@ -524,6 +556,9 @@ Result<void> Coordinator::reserve(const ExecutionPlanId& plan_id) {
   if (trt->second.lifecycle == TargetLifecycle::DRAINING || trt->second.lifecycle == TargetLifecycle::DEGRADED ||
       trt->second.lifecycle == TargetLifecycle::REVALIDATION_REQUIRED)
     return make_error("E_DRAIN", "target not accepting new admission");
+  if (trt->second.lifecycle == TargetLifecycle::OFFLINE || trt->second.lifecycle == TargetLifecycle::FAILED ||
+      trt->second.lifecycle == TargetLifecycle::RETIRED || !trt->second.reachable)
+    return make_error("E_TARGET_UNAVAILABLE", "target offline, failed, retired or unreachable");
 
   std::uint64_t op_ws = 0;
   auto oit = st_.operations.find(plan.operation);
@@ -552,6 +587,9 @@ Result<Coordinator::DispatchOutput> Coordinator::prepare_dispatch(const Executio
   auto stale = staleness_locked(plan);
   if (!stale.empty()) {
     plan.lifecycle = ExecutionLifecycle::SUPERSEDED;
+    release_admission(st_, plan);
+    const auto ait = st_.active_plans.find(plan.operation);
+    if (ait != st_.active_plans.end() && ait->second == plan.id) st_.active_plans.erase(ait);
     std::string why;
     for (auto& s : stale) why += s.dimension + "; ";
     return make_error("E_STALE_PLAN", "plan stale before dispatch: " + why);
@@ -688,6 +726,7 @@ Result<ExecutionResult> Coordinator::apply_result(const ResultMsg& msg) {
     res.ambiguous = true;
     res.verification = VerifyState::UNKNOWN;
     plan.lifecycle = ExecutionLifecycle::OUTCOME_UNKNOWN;
+    release_admission(st_, plan);
     st_.active_plans.erase(plan.operation);
     st_.results[res.id] = res;
     return res;
@@ -700,6 +739,7 @@ Result<ExecutionResult> Coordinator::apply_result(const ResultMsg& msg) {
     res.verification = VerifyState::MISMATCH;
     res.output_digest = msg.output_digest;
     plan.lifecycle = ExecutionLifecycle::FAILED;
+    release_admission(st_, plan);
     st_.active_plans.erase(plan.operation);
     st_.results[res.id] = res;
     return res;
@@ -711,13 +751,7 @@ Result<ExecutionResult> Coordinator::apply_result(const ResultMsg& msg) {
   plan.lifecycle = ExecutionLifecycle::COMMITTED;
   st_.active_plans.erase(plan.operation);
   st_.results[res.id] = res;
-
-  // Release reservation.
-  auto rs = st_.reservations.find(plan.target);
-  if (rs != st_.reservations.end()) {
-    if (rs->second.reserved_slots > 0) --rs->second.reserved_slots;
-    if (rs->second.reserved_workspace >= plan.reserved_workspace) rs->second.reserved_workspace -= plan.reserved_workspace;
-  }
+  release_admission(st_, plan);
   return res;
 }
 
@@ -740,11 +774,7 @@ Result<void> Coordinator::cancel_plan(const ExecutionPlanId& plan_id) {
       plan.lifecycle == ExecutionLifecycle::CANCELLED || plan.lifecycle == ExecutionLifecycle::SUPERSEDED ||
       plan.lifecycle == ExecutionLifecycle::FENCED)
     return make_error("E_PLAN_STATE", "plan is terminal; cannot cancel");
-  auto rs = st_.reservations.find(plan.target);
-  if (rs != st_.reservations.end()) {
-    if (rs->second.reserved_slots > 0) --rs->second.reserved_slots;
-    if (rs->second.reserved_workspace >= plan.reserved_workspace) rs->second.reserved_workspace -= plan.reserved_workspace;
-  }
+  release_admission(st_, plan);  // only what this plan holds (nothing if it never reserved)
   plan.lifecycle = ExecutionLifecycle::CANCELLED;
   st_.active_plans.erase(plan.operation);
   return Result<void>();
@@ -770,15 +800,8 @@ Result<void> Coordinator::fence_worker(const WorkerBootId& boot) {
   }
   for (auto& [pid, plan] : st_.plans) {
     (void)pid;
-    if (plan.authority.snapshot.worker_boot == boot && plan.lifecycle != ExecutionLifecycle::COMMITTED &&
-        plan.lifecycle != ExecutionLifecycle::FAILED && plan.lifecycle != ExecutionLifecycle::CANCELLED &&
-        plan.lifecycle != ExecutionLifecycle::SUPERSEDED && plan.lifecycle != ExecutionLifecycle::FENCED) {
-      plan.lifecycle = (plan.lifecycle == ExecutionLifecycle::DISPATCHED ||
-                        plan.lifecycle == ExecutionLifecycle::RUNNING ||
-                        plan.lifecycle == ExecutionLifecycle::VERIFYING)
-                           ? ExecutionLifecycle::OUTCOME_UNKNOWN
-                           : ExecutionLifecycle::FENCED;
-    }
+    if (plan.authority.snapshot.worker_boot == boot && !plan_terminal(plan.lifecycle))
+      end_plan(st_, plan, ExecutionLifecycle::FENCED);
   }
   rebuild_active_plans_locked();
   return Result<void>();
@@ -805,15 +828,8 @@ Result<void> Coordinator::on_worker_disconnected(const WorkerBootId& boot) {
   }
   for (auto& [pid, plan] : st_.plans) {
     (void)pid;
-    if (plan.authority.snapshot.worker_boot == boot && plan.lifecycle != ExecutionLifecycle::COMMITTED &&
-        plan.lifecycle != ExecutionLifecycle::FAILED && plan.lifecycle != ExecutionLifecycle::CANCELLED &&
-        plan.lifecycle != ExecutionLifecycle::SUPERSEDED && plan.lifecycle != ExecutionLifecycle::FENCED) {
-      plan.lifecycle = (plan.lifecycle == ExecutionLifecycle::DISPATCHED ||
-                        plan.lifecycle == ExecutionLifecycle::RUNNING ||
-                        plan.lifecycle == ExecutionLifecycle::VERIFYING)
-                           ? ExecutionLifecycle::OUTCOME_UNKNOWN
-                           : ExecutionLifecycle::FENCED;
-    }
+    if (plan.authority.snapshot.worker_boot == boot && !plan_terminal(plan.lifecycle))
+      end_plan(st_, plan, ExecutionLifecycle::FENCED);
   }
   rebuild_active_plans_locked();
   return Result<void>();
@@ -828,10 +844,10 @@ Result<void> Coordinator::retire_target(const NearMemoryTargetId& target) {
   trt->second.dynamic_current = false;
   for (auto& [pid, plan] : st_.plans) {
     (void)pid;
-    if (plan.target == target && plan.lifecycle != ExecutionLifecycle::COMMITTED &&
-        plan.lifecycle != ExecutionLifecycle::FAILED && plan.lifecycle != ExecutionLifecycle::CANCELLED &&
-        plan.lifecycle != ExecutionLifecycle::SUPERSEDED && plan.lifecycle != ExecutionLifecycle::FENCED)
+    if (plan.target == target && !plan_terminal(plan.lifecycle)) {
       plan.lifecycle = ExecutionLifecycle::FENCED;
+      release_admission(st_, plan);
+    }
   }
   rebuild_active_plans_locked();
   return Result<void>();
@@ -933,56 +949,55 @@ bool get_snapshot(ByteReader& r, AuthoritySnapshot& s) {
 
 std::size_t bounded(std::size_t n) { return n > kMaxPersistCount ? kMaxPersistCount : n; }
 
+// Writes the record count and then exactly that many records (at most kMaxPersistCount).
+template <class Map, class Put>
+void put_records(ByteWriter& w, const Map& m, Put put) {
+  std::size_t n = bounded(m.size());
+  w.write_u64(n);
+  for (const auto& [id, v] : m) {
+    (void)id;
+    if (n-- == 0) break;
+    put(v);
+  }
+}
+
+// Writes a per-record list: at most kMaxPersistList entries, preceded by their count.
+template <class T, class Put>
+void put_list(ByteWriter& w, const std::vector<T>& list, Put put) {
+  const std::size_t n = std::min(list.size(), kMaxPersistList);
+  w.write_u64(n);
+  for (std::size_t i = 0; i < n; ++i) put(list[i]);
+}
+
 void encode_state(const RuntimeState& st, ByteWriter& w) {
   put_id(w, st.coordinator_id);
   put_gen(w, st.epoch);
 
-  std::size_t md = bounded(st.memory_domains.size());
-  w.write_u64(md);
-  for (const auto& [id, v] : st.memory_domains) {
-    (void)id;
+  put_records(w, st.memory_domains, [&](const auto& v) {
     put_id(w, v.id); put_gen(w, v.generation); w.write_string(v.name); put_bool(w, v.durable);
-  }
-  std::size_t ds = bounded(st.datasets.size());
-  w.write_u64(ds);
-  for (const auto& [id, v] : st.datasets) {
-    (void)id;
+  });
+  put_records(w, st.datasets, [&](const auto& v) {
     put_id(w, v.id); put_gen(w, v.generation); w.write_string(v.name); w.write_string(v.producer); put_bool(w, v.durable);
-  }
-  std::size_t rg = bounded(st.regions.size());
-  w.write_u64(rg);
-  for (const auto& [id, v] : st.regions) {
-    (void)id;
+  });
+  put_records(w, st.regions, [&](const auto& v) {
     put_id(w, v.id); put_gen(w, v.generation); put_id(w, v.dataset); put_gen(w, v.dataset_generation);
     put_id(w, v.memory_domain); w.write_u64(v.window.offset); w.write_u64(v.window.length);
     put_shape(w, v.shape); put_enum(w, v.integrity); put_bool(w, v.durable);
-  }
-  std::size_t pr = bounded(st.programs.size());
-  w.write_u64(pr);
-  for (const auto& [id, v] : st.programs) {
-    (void)id;
+  });
+  put_records(w, st.programs, [&](const auto& v) {
     put_id(w, v.id); put_gen(w, v.generation); w.write_string(v.name);
     put_enum(w, v.op_class); put_enum(w, v.target_kind); w.write_string(v.digest);
-    w.write_u64(v.data_types.size());
-    for (auto dt : v.data_types) put_enum(w, dt);
-    w.write_u64(v.layouts.size());
-    for (auto l : v.layouts) put_enum(w, l);
+    put_list(w, v.data_types, [&](const auto& dt) { put_enum(w, dt); });
+    put_list(w, v.layouts, [&](const auto& l) { put_enum(w, l); });
     w.write_u64(v.workspace_bytes); put_enum(w, v.lifecycle); put_bool(w, v.predefined); put_bool(w, v.validated);
-  }
-  std::size_t po = bounded(st.policies.size());
-  w.write_u64(po);
-  for (const auto& [id, v] : st.policies) {
-    (void)id;
+  });
+  put_records(w, st.policies, [&](const auto& v) {
     put_id(w, v.id); put_gen(w, v.generation); w.write_string(v.name); put_enum(w, v.outcome);
-    w.write_u64(v.permitted_fallbacks.size());
-    for (auto d : v.permitted_fallbacks) put_enum(w, d);
+    put_list(w, v.permitted_fallbacks, [&](const auto& d) { put_enum(w, d); });
     w.write_f64(v.required_confidence); w.write_f64(v.near_memory_bias);
     put_bool(w, v.reject_on_stale); w.write_u64(v.max_near_memory_input_bytes); put_bool(w, v.require_verification);
-  }
-  std::size_t op = bounded(st.operations.size());
-  w.write_u64(op);
-  for (const auto& [id, v] : st.operations) {
-    (void)id;
+  });
+  put_records(w, st.operations, [&](const auto& v) {
     put_id(w, v.id); put_gen(w, v.generation); put_enum(w, v.op_class);
     put_id(w, v.dataset); put_gen(w, v.dataset_generation);
     put_id(w, v.region); put_gen(w, v.region_generation);
@@ -994,31 +1009,21 @@ void encode_state(const RuntimeState& st, ByteWriter& w) {
     put_bool(w, v.program.has_value());
     if (v.program.has_value()) { put_id(w, v.program.value()); put_gen(w, v.program_generation.value()); }
     w.write_string(v.description);
-  }
-  std::size_t tg = bounded(st.targets.size());
-  w.write_u64(tg);
-  for (const auto& [id, v] : st.targets) {
-    (void)id;
+  });
+  put_records(w, st.targets, [&](const auto& v) {
     put_id(w, v.id); put_gen(w, v.generation); put_enum(w, v.provider); put_enum(w, v.kind);
     w.write_string(v.name); w.write_string(v.description); put_id(w, v.failure_domain);
-    w.write_u64(v.memory_domains.size());
-    for (auto m : v.memory_domains) put_id(w, m);
-    w.write_u64(v.supported_ops.size());
-    for (auto o : v.supported_ops) put_enum(w, o);
-    w.write_u64(v.supported_data_types.size());
-    for (auto d : v.supported_data_types) put_enum(w, d);
-    w.write_u64(v.supported_layouts.size());
-    for (auto l : v.supported_layouts) put_enum(w, l);
+    put_list(w, v.memory_domains, [&](const auto& m) { put_id(w, m); });
+    put_list(w, v.supported_ops, [&](const auto& o) { put_enum(w, o); });
+    put_list(w, v.supported_data_types, [&](const auto& d) { put_enum(w, d); });
+    put_list(w, v.supported_layouts, [&](const auto& l) { put_enum(w, l); });
     w.write_u64(v.max_input_bytes); w.write_u64(v.alignment_constraint); w.write_u32(v.concurrency_capacity);
     w.write_u64(v.queue_depth); w.write_u64(v.workspace_bytes); put_enum(w, v.access_semantics);
     put_bool(w, v.requires_staging); put_bool(w, v.synthetic); put_bool(w, v.supports_verification);
     put_bool(w, v.supports_cancellation); put_bool(w, v.supports_drain); w.write_string(v.authority_owner);
-  }
+  });
   // Bounded plan/result history.
-  std::size_t pl = bounded(st.plans.size());
-  w.write_u64(pl);
-  for (const auto& [id, v] : st.plans) {
-    (void)id;
+  put_records(w, st.plans, [&](const auto& v) {
     put_id(w, v.id); put_gen(w, v.generation); put_snapshot(w, v.authority.snapshot);
     put_id(w, v.target); put_gen(w, v.target_generation); put_id(w, v.operation);
     put_enum(w, v.op_class); put_id(w, v.dataset); put_gen(w, v.dataset_generation);
@@ -1029,20 +1034,16 @@ void encode_state(const RuntimeState& st, ByteWriter& w) {
     put_bool(w, v.attempt_id.has_value());
     if (v.attempt_id.has_value()) put_id(w, v.attempt_id.value());
     put_enum(w, v.retry_class); put_enum(w, v.decision);
-    w.write_u64(v.notes.size());
-    for (auto& n : v.notes) w.write_string(n);
-  }
-  std::size_t rs = bounded(st.results.size());
-  w.write_u64(rs);
-  for (const auto& [id, v] : st.results) {
-    (void)id;
+    put_list(w, v.notes, [&](const auto& n) { w.write_string(n); });
+  });
+  put_records(w, st.results, [&](const auto& v) {
     put_id(w, v.id); put_gen(w, v.generation); put_id(w, v.plan); put_gen(w, v.plan_generation);
     put_id(w, v.dispatch); put_id(w, v.attempt); put_id(w, v.target); put_gen(w, v.target_generation);
     put_id(w, v.worker_boot); put_gen(w, v.epoch); put_gen(w, v.dataset_generation);
     put_gen(w, v.region_generation); put_gen(w, v.operation_generation);
     put_enum(w, v.verification); w.write_string(v.output_digest); w.write_u64(v.output_bytes);
     put_bool(w, v.committed); put_bool(w, v.ambiguous); w.write_string(v.note);
-  }
+  });
 }
 
 bool decode_state(RuntimeState& st, ByteReader& r) {
@@ -1056,15 +1057,15 @@ bool decode_state(RuntimeState& st, ByteReader& r) {
   if (!r.read_u64(n) || n > kMaxPersistCount) return false;
   for (std::uint64_t i = 0; i < n; ++i) { DataRegionDescriptor v; std::uint64_t o=0,l=0; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !get_id(r, v.dataset) || !get_gen(r, v.dataset_generation) || !get_id(r, v.memory_domain) || !r.read_u64(o) || !r.read_u64(l) || !get_shape(r, v.shape) || !get_enum(r, v.integrity) || !get_bool(r, v.durable)) return false; v.window.offset = o; v.window.length = l; st.regions[v.id] = v; }
   if (!r.read_u64(n) || n > kMaxPersistCount) return false;
-  for (std::uint64_t i = 0; i < n; ++i) { Program v; std::uint64_t ndt=0,nl=0; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !r.read_string(v.name) || !get_enum(r, v.op_class) || !get_enum(r, v.target_kind) || !r.read_string(v.digest) || !r.read_u64(ndt)) return false; for (std::uint64_t j=0;j<ndt && j<64;++j){ DataType dt; if(!get_enum(r,dt)) return false; v.data_types.push_back(dt);} if(!r.read_u64(nl)) return false; for(std::uint64_t j=0;j<nl && j<64;++j){ Layout l; if(!get_enum(r,l)) return false; v.layouts.push_back(l);} if(!r.read_u64(v.workspace_bytes)||!get_enum(r,v.lifecycle)||!get_bool(r,v.predefined)||!get_bool(r,v.validated)) return false; st.programs[v.id] = v; }
+  for (std::uint64_t i = 0; i < n; ++i) { Program v; std::uint64_t ndt=0,nl=0; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !r.read_string(v.name) || !get_enum(r, v.op_class) || !get_enum(r, v.target_kind) || !r.read_string(v.digest) || !r.read_u64(ndt)) return false; if (ndt > kMaxPersistList) return false; for (std::uint64_t j=0;j<ndt;++j){ DataType dt; if(!get_enum(r,dt)) return false; v.data_types.push_back(dt);} if(!r.read_u64(nl)) return false; if (nl > kMaxPersistList) return false; for (std::uint64_t j=0;j<nl;++j){ Layout l; if(!get_enum(r,l)) return false; v.layouts.push_back(l);} if(!r.read_u64(v.workspace_bytes)||!get_enum(r,v.lifecycle)||!get_bool(r,v.predefined)||!get_bool(r,v.validated)) return false; st.programs[v.id] = v; }
   if (!r.read_u64(n) || n > kMaxPersistCount) return false;
-  for (std::uint64_t i = 0; i < n; ++i) { Policy v; std::uint64_t nf=0; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !r.read_string(v.name) || !get_enum(r, v.outcome) || !r.read_u64(nf)) return false; for(std::uint64_t j=0;j<nf && j<64;++j){ Decision d; if(!get_enum(r,d)) return false; v.permitted_fallbacks.push_back(d);} if(!r.read_f64(v.required_confidence)||!r.read_f64(v.near_memory_bias)||!get_bool(r,v.reject_on_stale)||!r.read_u64(v.max_near_memory_input_bytes)||!get_bool(r,v.require_verification)) return false; st.policies[v.id] = v; }
+  for (std::uint64_t i = 0; i < n; ++i) { Policy v; std::uint64_t nf=0; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !r.read_string(v.name) || !get_enum(r, v.outcome) || !r.read_u64(nf)) return false; if (nf > kMaxPersistList) return false; for (std::uint64_t j=0;j<nf;++j){ Decision d; if(!get_enum(r,d)) return false; v.permitted_fallbacks.push_back(d);} if(!r.read_f64(v.required_confidence)||!r.read_f64(v.near_memory_bias)||!get_bool(r,v.reject_on_stale)||!r.read_u64(v.max_near_memory_input_bytes)||!get_bool(r,v.require_verification)) return false; st.policies[v.id] = v; }
   if (!r.read_u64(n) || n > kMaxPersistCount) return false;
   for (std::uint64_t i = 0; i < n; ++i) { OperationSpec v; bool has_prog=false; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !get_enum(r, v.op_class) || !get_id(r, v.dataset) || !get_gen(r, v.dataset_generation) || !get_id(r, v.region) || !get_gen(r, v.region_generation) || !get_shape(r, v.shape) || !r.read_u64(v.input_bytes) || !r.read_u64(v.output_bytes) || !r.read_u64(v.workspace_bytes) || !get_enum(r, v.output_data_type) || !get_bool(r, v.determinism_required) || !r.read_u64(v.max_tolerated_latency_ns) || !r.read_u64(v.required_throughput_bps) || !get_enum(r, v.integrity) || !get_enum(r, v.retry_class) || !get_id(r, v.policy) || !get_gen(r, v.policy_generation) || !get_bool(r, has_prog) || !r.read_string(v.description)) return false; if (has_prog) { KernelOrProgramId pid; ProgramGeneration pg; if (!get_id(r, pid) || !get_gen(r, pg)) return false; v.program = pid; v.program_generation = pg; } st.operations[v.id] = v; }
   if (!r.read_u64(n) || n > kMaxPersistCount) return false;
-  for (std::uint64_t i = 0; i < n; ++i) { TargetDefinition v; std::uint64_t nid=0,no=0,ndt=0,nl=0; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !get_enum(r, v.provider) || !get_enum(r, v.kind) || !r.read_string(v.name) || !r.read_string(v.description) || !get_id(r, v.failure_domain) || !r.read_u64(nid)) return false; for(std::uint64_t j=0;j<nid && j<64;++j){ MemoryDomainId m; if(!get_id(r,m)) return false; v.memory_domains.push_back(m);} if(!r.read_u64(no)) return false; for(std::uint64_t j=0;j<no && j<64;++j){ OperationClass o; if(!get_enum(r,o)) return false; v.supported_ops.push_back(o);} if(!r.read_u64(ndt)) return false; for(std::uint64_t j=0;j<ndt && j<64;++j){ DataType d; if(!get_enum(r,d)) return false; v.supported_data_types.push_back(d);} if(!r.read_u64(nl)) return false; for(std::uint64_t j=0;j<nl && j<64;++j){ Layout l; if(!get_enum(r,l)) return false; v.supported_layouts.push_back(l);} std::uint32_t cc=0; if(!r.read_u64(v.max_input_bytes)||!r.read_u64(v.alignment_constraint)||!r.read_u32(cc)||!r.read_u64(v.queue_depth)||!r.read_u64(v.workspace_bytes)||!get_enum(r,v.access_semantics)||!get_bool(r,v.requires_staging)||!get_bool(r,v.synthetic)||!get_bool(r,v.supports_verification)||!get_bool(r,v.supports_cancellation)||!get_bool(r,v.supports_drain)||!r.read_string(v.authority_owner)) return false; v.concurrency_capacity = cc; st.targets[v.id] = v; }
+  for (std::uint64_t i = 0; i < n; ++i) { TargetDefinition v; std::uint64_t nid=0,no=0,ndt=0,nl=0; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !get_enum(r, v.provider) || !get_enum(r, v.kind) || !r.read_string(v.name) || !r.read_string(v.description) || !get_id(r, v.failure_domain) || !r.read_u64(nid)) return false; if (nid > kMaxPersistList) return false; for (std::uint64_t j=0;j<nid;++j){ MemoryDomainId m; if(!get_id(r,m)) return false; v.memory_domains.push_back(m);} if(!r.read_u64(no)) return false; if (no > kMaxPersistList) return false; for (std::uint64_t j=0;j<no;++j){ OperationClass o; if(!get_enum(r,o)) return false; v.supported_ops.push_back(o);} if(!r.read_u64(ndt)) return false; if (ndt > kMaxPersistList) return false; for (std::uint64_t j=0;j<ndt;++j){ DataType d; if(!get_enum(r,d)) return false; v.supported_data_types.push_back(d);} if(!r.read_u64(nl)) return false; if (nl > kMaxPersistList) return false; for (std::uint64_t j=0;j<nl;++j){ Layout l; if(!get_enum(r,l)) return false; v.supported_layouts.push_back(l);} std::uint32_t cc=0; if(!r.read_u64(v.max_input_bytes)||!r.read_u64(v.alignment_constraint)||!r.read_u32(cc)||!r.read_u64(v.queue_depth)||!r.read_u64(v.workspace_bytes)||!get_enum(r,v.access_semantics)||!get_bool(r,v.requires_staging)||!get_bool(r,v.synthetic)||!get_bool(r,v.supports_verification)||!get_bool(r,v.supports_cancellation)||!get_bool(r,v.supports_drain)||!r.read_string(v.authority_owner)) return false; v.concurrency_capacity = cc; st.targets[v.id] = v; }
   if (!r.read_u64(n) || n > kMaxPersistCount) return false;
-  for (std::uint64_t i = 0; i < n; ++i) { ExecutionPlan v; bool hasd=false,hasa=false; std::uint64_t nnotes=0; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !get_snapshot(r, v.authority.snapshot) || !get_id(r, v.target) || !get_gen(r, v.target_generation) || !get_id(r, v.operation) || !get_enum(r, v.op_class) || !get_id(r, v.dataset) || !get_gen(r, v.dataset_generation) || !get_id(r, v.region) || !get_gen(r, v.region_generation) || !get_enum(r, v.lifecycle) || !r.read_u64(v.reserved_slots) || !r.read_u64(v.reserved_workspace) || !get_bool(r, hasd)) return false; if (hasd) { DispatchId d; if (!get_id(r, d)) return false; v.dispatch_id = d; } if (!get_bool(r, hasa)) return false; if (hasa) { AttemptId a; if (!get_id(r, a)) return false; v.attempt_id = a; } if (!get_enum(r, v.retry_class) || !get_enum(r, v.decision) || !r.read_u64(nnotes)) return false; v.authority.plan = v.id; v.authority.plan_generation = v.generation; for(std::uint64_t j=0;j<nnotes && j<64;++j){ std::string s; if(!r.read_string(s)) return false; v.notes.push_back(s);} st.plans[v.id] = v; }
+  for (std::uint64_t i = 0; i < n; ++i) { ExecutionPlan v; bool hasd=false,hasa=false; std::uint64_t nnotes=0; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !get_snapshot(r, v.authority.snapshot) || !get_id(r, v.target) || !get_gen(r, v.target_generation) || !get_id(r, v.operation) || !get_enum(r, v.op_class) || !get_id(r, v.dataset) || !get_gen(r, v.dataset_generation) || !get_id(r, v.region) || !get_gen(r, v.region_generation) || !get_enum(r, v.lifecycle) || !r.read_u64(v.reserved_slots) || !r.read_u64(v.reserved_workspace) || !get_bool(r, hasd)) return false; if (hasd) { DispatchId d; if (!get_id(r, d)) return false; v.dispatch_id = d; } if (!get_bool(r, hasa)) return false; if (hasa) { AttemptId a; if (!get_id(r, a)) return false; v.attempt_id = a; } if (!get_enum(r, v.retry_class) || !get_enum(r, v.decision) || !r.read_u64(nnotes)) return false; v.authority.plan = v.id; v.authority.plan_generation = v.generation; if (nnotes > kMaxPersistList) return false; for (std::uint64_t j=0;j<nnotes;++j){ std::string s; if(!r.read_string(s)) return false; v.notes.push_back(s);} st.plans[v.id] = v; }
   if (!r.read_u64(n) || n > kMaxPersistCount) return false;
   for (std::uint64_t i = 0; i < n; ++i) { ExecutionResult v; if (!get_id(r, v.id) || !get_gen(r, v.generation) || !get_id(r, v.plan) || !get_gen(r, v.plan_generation) || !get_id(r, v.dispatch) || !get_id(r, v.attempt) || !get_id(r, v.target) || !get_gen(r, v.target_generation) || !get_id(r, v.worker_boot) || !get_gen(r, v.epoch) || !get_gen(r, v.dataset_generation) || !get_gen(r, v.region_generation) || !get_gen(r, v.operation_generation) || !get_enum(r, v.verification) || !r.read_string(v.output_digest) || !r.read_u64(v.output_bytes) || !get_bool(r, v.committed) || !get_bool(r, v.ambiguous) || !r.read_string(v.note)) return false; st.results[v.id] = v; }
   return true;
@@ -1098,13 +1099,9 @@ Result<void> Coordinator::load(const std::filesystem::path& path) {
     for (auto& [rid, ev] : st_.data_evidence) { (void)rid; ev.dynamic_current = false; }
     for (auto& [pid, plan] : st_.plans) {
       (void)pid;
-      if (plan.lifecycle != ExecutionLifecycle::COMMITTED) {
-        plan.lifecycle = (plan.lifecycle == ExecutionLifecycle::DISPATCHED ||
-                          plan.lifecycle == ExecutionLifecycle::RUNNING ||
-                          plan.lifecycle == ExecutionLifecycle::VERIFYING)
-                             ? ExecutionLifecycle::OUTCOME_UNKNOWN
-                             : ExecutionLifecycle::SUPERSEDED;
-      }
+      if (!plan_terminal(plan.lifecycle)) end_plan(st_, plan, ExecutionLifecycle::SUPERSEDED);
+      plan.reserved_slots = 0;  // admission is not persisted
+      plan.reserved_workspace = 0;
     }
     rebuild_active_plans_locked();
     st_.reservations.clear();

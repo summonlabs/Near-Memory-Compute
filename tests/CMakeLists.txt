@@ -18,6 +18,8 @@ nmc_add_test(nmc_test_concurrency test_concurrency.cpp)
 nmc_add_test(nmc_test_adversarial test_adversarial.cpp)
 nmc_add_test(nmc_test_system test_system.cpp)
 nmc_add_test(nmc_test_distributed test_distributed.cpp)
+nmc_add_test(nmc_test_regression test_regression.cpp)
+nmc_add_test(nmc_test_regression_distributed test_regression_distributed.cpp)
 
 if(NMC_BUILD_CUDA AND TARGET near_memory_compute_cuda)
   add_executable(nmc_test_cuda test_cuda.cpp)

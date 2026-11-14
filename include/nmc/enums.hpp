@@ -225,4 +225,8 @@ template <> inline std::optional<Layout> parse_enum<Layout>(std::string_view n) 
 template <> inline std::optional<PolicyOutcome> parse_enum<PolicyOutcome>(std::string_view n) { return parse_range<PolicyOutcome>(3, n); }
 template <> inline std::optional<IntegrityState> parse_enum<IntegrityState>(std::string_view n) { return parse_range<IntegrityState>(4, n); }
 
+// True when v is a member of its enumeration (its canonical name parses back).
+template <class E>
+inline bool valid_enum(E v) { return parse_enum<E>(to_string(v)).has_value(); }
+
 }  // namespace nmc

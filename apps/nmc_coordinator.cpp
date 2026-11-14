@@ -131,19 +131,25 @@ int main(int argc, char** argv) {
             }
             break;
           }
+          // Worker frames count only on a connection that said HELLO, and what they publish
+          // belongs to that worker boot, so its disconnect invalidates it.
           case FrameType::REGISTER_TARGET: {
+            if (!is_worker) break;
             if (auto m = decode_register_target(pr)) { m->owner_boot = boot; node.coord.apply_register_target(*m); }
             break;
           }
           case FrameType::CAPABILITY: {
-            if (auto m = decode_capability(pr)) { if (m->publisher.is_null()) m->publisher = boot; node.coord.apply_capability(*m); }
+            if (!is_worker) break;
+            if (auto m = decode_capability(pr)) { m->publisher = boot; node.coord.apply_capability(*m); }
             break;
           }
           case FrameType::DATA_EVIDENCE: {
-            if (auto m = decode_data_evidence(pr)) { if (m->publisher.is_null()) m->publisher = boot; node.coord.apply_data_evidence(*m); }
+            if (!is_worker) break;
+            if (auto m = decode_data_evidence(pr)) { m->publisher = boot; node.coord.apply_data_evidence(*m); }
             break;
           }
           case FrameType::HEARTBEAT: {
+            if (!is_worker) break;
             if (auto m = decode_heartbeat(pr)) node.coord.apply_heartbeat(*m);
             break;
           }
@@ -236,6 +242,7 @@ int main(int argc, char** argv) {
                 }
               } else {
                 reply.note = "dispatch not reserved / stale";
+                node.coord.cancel_plan(plan_id);  // return the admission of a plan left RESERVED
               }
             } else {
               reply.note = "reserve failed";
