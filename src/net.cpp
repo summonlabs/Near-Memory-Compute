@@ -1,12 +1,15 @@
 #include "nmc/net.hpp"
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 
-#include <atomic>
-#include <cerrno>
 #include <climits>
 #include <cstring>
 #include <mutex>
@@ -17,26 +20,22 @@ namespace nmc {
 constexpr std::uint64_t kInvalidSocket = static_cast<std::uint64_t>(~0ull);
 
 namespace {
-std::once_flag g_wsa_once;
-bool g_wsa_init_ok = false;
-
-void wsa_init() {
-  WSADATA d;
-  g_wsa_init_ok = (WSAStartup(MAKEWORD(2, 2), &d) == 0);
-}
+std::mutex g_wsa_mutex;
+bool g_wsa_ready = false;
 }  // namespace
 
 Result<void> net_init() {
-  std::call_once(g_wsa_once, wsa_init);
-  if (!g_wsa_init_ok) return make_error("E_NET_INIT", "WSAStartup failed");
+  std::lock_guard<std::mutex> lk(g_wsa_mutex);
+  WSADATA d;
+  if (!g_wsa_ready && WSAStartup(MAKEWORD(2, 2), &d) != 0) return make_error("E_NET_INIT", "WSAStartup failed");
+  g_wsa_ready = true;
   return Result<void>();
 }
 
 void net_cleanup() {
-  if (g_wsa_init_ok) {
-    WSACleanup();
-    g_wsa_init_ok = false;
-  }
+  std::lock_guard<std::mutex> lk(g_wsa_mutex);
+  if (g_wsa_ready) WSACleanup();
+  g_wsa_ready = false;
 }
 
 TcpSocket::TcpSocket() = default;
@@ -57,10 +56,16 @@ bool TcpSocket::valid() const noexcept { return handle_ != kInvalidSocket; }
 void TcpSocket::close() noexcept {
   if (valid()) {
     SOCKET s = static_cast<SOCKET>(handle_);
-    shutdown(s, SD_BOTH);
+    ::shutdown(s, SD_BOTH);
     closesocket(s);
     handle_ = kInvalidSocket;
   }
+}
+void TcpSocket::shutdown() const noexcept {
+  if (!valid()) return;
+  ::shutdown(static_cast<SOCKET>(handle_), SD_BOTH);
+  // A recv that waits already does not see that; one that comes later does.
+  CancelIoEx(reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handle_)), nullptr);
 }
 std::uint64_t TcpSocket::native_handle() const noexcept { return handle_; }
 
@@ -121,16 +126,17 @@ Result<void> TcpListener::listen(const std::string& host, std::uint16_t port, in
   if (!init) return init.error();
   SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) return make_error("E_NET_SOCKET", "socket failed");
-  // Allow address reuse to make fast restart reliable.
+  // The port belongs to this process alone (SO_REUSEADDR would let another one take it over).
   int yes = 1;
-  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+  setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes), sizeof(yes));
   sockaddr_in addr;
   std::memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
   addr.sin_addr.s_addr = INADDR_ANY;
-  if (!host.empty()) {
-    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+  if (!host.empty() && inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+    closesocket(s);  // an address that is none must not become every address
+    return make_error("E_NET_ADDR", "invalid address");
   }
   if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
     closesocket(s);
@@ -140,6 +146,7 @@ Result<void> TcpListener::listen(const std::string& host, std::uint16_t port, in
     closesocket(s);
     return make_error("E_NET_LISTEN", "listen failed: " + std::to_string(WSAGetLastError()));
   }
+  close();
   // Retrieve actual bound port.
   sockaddr_in lb; int lsz = sizeof(lb);
   if (getsockname(s, reinterpret_cast<sockaddr*>(&lb), &lsz) == 0) port_ = ntohs(lb.sin_port);

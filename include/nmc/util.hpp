@@ -19,6 +19,14 @@ inline std::optional<std::uint64_t> checked_mul_u64(std::uint64_t a, std::uint64
   return a * b;
 }
 
+// Costs add up to the largest number at most: a sum that wrapped around would look cheap.
+inline std::uint64_t saturating_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
+  return checked_add_u64(a, b).value_or(UINT64_MAX);
+}
+inline std::uint64_t saturating_mul_u64(std::uint64_t a, std::uint64_t b) noexcept {
+  return checked_mul_u64(a, b).value_or(UINT64_MAX);
+}
+
 // Round value up to a power-of-two alignment. Returns 0 on overflow.
 inline std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t alignment) noexcept {
   if (alignment == 0) return value;

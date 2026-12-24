@@ -16,6 +16,10 @@
 #include "nmc/ids.hpp"
 #include "nmc/operation.hpp"
 
+// windows.h defines ERROR as a number.
+#pragma push_macro("ERROR")
+#undef ERROR
+
 namespace nmc {
 
 constexpr std::uint32_t kProtocolMagic = 0x4D4F434E;  // "NCOM" little-endian
@@ -154,6 +158,7 @@ struct HeartbeatMsg {
   std::uint64_t latency_ns = 0;
   std::uint64_t throughput_bps = 0;
   double confidence = 0.0;
+  WorkerBootId publisher;   // not on the wire: the coordinator fills in the sending connection's boot
 };
 struct DispatchMsg {
   ExecutionPlanId plan;
@@ -213,6 +218,13 @@ struct RevalidateMsg { NearMemoryTargetId target; };
 
 // ---- Payload encode/decode (payload_len is 0 for empty payloads). ----
 
+// A message is all of its payload: bytes after it make it malformed.
+template <class M>
+inline std::optional<M> whole(const ByteReader& r, const M& m) {
+  if (!r.at_end()) return std::nullopt;
+  return m;
+}
+
 inline void encode_hello(ByteWriter& w, const HelloMsg& m) {
   w.write_u64(m.worker.value()); w.write_u64(m.worker_boot.value()); w.write_string(m.name);
 }
@@ -220,7 +232,7 @@ inline std::optional<HelloMsg> decode_hello(ByteReader& r) {
   HelloMsg m; std::uint64_t a=0,b=0;
   if (!r.read_u64(a) || !r.read_u64(b) || !r.read_string(m.name)) return std::nullopt;
   m.worker = WorkerId(a); m.worker_boot = WorkerBootId(b);
-  return m;
+  return whole(r, m);
 }
 inline void encode_register_target(ByteWriter& w, const RegisterTargetMsg& m) {
   w.write_u64(m.target.value()); w.write_u64(m.generation.value());
@@ -243,8 +255,7 @@ inline std::optional<RegisterTargetMsg> decode_register_target(ByteReader& r) {
   std::uint16_t p=0,k=0; if (!r.read_u16(p) || !r.read_u16(k)) return std::nullopt;
   m.provider = static_cast<ProviderKind>(p); m.kind = static_cast<TargetKind>(k);
   if (!valid_enum(m.provider) || !valid_enum(m.kind)) return std::nullopt;
-  std::uint8_t syn=0; if (!r.read_u8(syn) || !r.read_string(m.name)) return std::nullopt;
-  m.synthetic = syn != 0;
+  if (!r.read_bool(m.synthetic) || !r.read_string(m.name)) return std::nullopt;
   // A count above the bound is malformed: never read part of a list and parse the rest of it
   // as the following fields.
   if (!r.read_u64(nops) || nops > 64) return std::nullopt;
@@ -256,7 +267,7 @@ inline std::optional<RegisterTargetMsg> decode_register_target(ByteReader& r) {
   if (!r.read_u64(m.max_input_bytes) || !r.read_u64(m.alignment) || !r.read_u32(m.concurrency)) return std::nullopt;
   std::uint64_t ws=0,ob=0; if(!r.read_u64(ws)||!r.read_u64(ob)) return std::nullopt;
   m.workspace = ws; m.owner_boot = WorkerBootId(ob);
-  return m;
+  return whole(r, m);
 }
 inline void encode_capability(ByteWriter& w, const CapabilityMsg& m) {
   w.write_u64(m.target.value()); w.write_u64(m.generation.value());
@@ -273,7 +284,7 @@ inline std::optional<CapabilityMsg> decode_capability(ByteReader& r) {
   for (std::uint64_t i=0;i<n;++i){ CapabilityEntryWire e; std::uint16_t s=0; if(!r.read_string(e.key)||!r.read_u16(s)) return std::nullopt; e.state=static_cast<CapabilityState>(s); if (!valid_enum(e.state)) return std::nullopt; m.entries.push_back(std::move(e)); }
   std::uint64_t eg=0; if(!r.read_u64(eg)) return std::nullopt; m.evidence_generation = EvidenceGeneration(eg);
   std::uint64_t pb=0; if(!r.read_u64(pb)) return std::nullopt; m.publisher = WorkerBootId(pb);
-  return m;
+  return whole(r, m);
 }
 inline void encode_data_evidence(ByteWriter& w, const DataEvidenceMsg& m) {
   w.write_u64(m.region.value()); w.write_u64(m.region_generation.value());
@@ -284,16 +295,14 @@ inline void encode_data_evidence(ByteWriter& w, const DataEvidenceMsg& m) {
 inline std::optional<DataEvidenceMsg> decode_data_evidence(ByteReader& r) {
   DataEvidenceMsg m;
   std::uint64_t region=0, region_gen=0, dataset=0, dataset_gen=0, domain=0, domain_gen=0;
-  std::uint8_t pr=0, cu=0, re=0;
   if (!r.read_u64(region) || !r.read_u64(region_gen) || !r.read_u64(dataset) || !r.read_u64(dataset_gen)
       || !r.read_u64(domain) || !r.read_u64(domain_gen)) return std::nullopt;
-  if (!r.read_u8(pr) || !r.read_u8(cu) || !r.read_u8(re)) return std::nullopt;
+  if (!r.read_bool(m.present) || !r.read_bool(m.current) || !r.read_bool(m.reachable)) return std::nullopt;
   m.region = DataRegionId(region); m.region_generation = DataRegionGeneration(region_gen);
   m.dataset = DatasetId(dataset); m.dataset_generation = DatasetGeneration(dataset_gen);
   m.memory_domain = MemoryDomainId(domain); m.memory_domain_generation = MemoryDomainGeneration(domain_gen);
-  m.present = pr != 0; m.current = cu != 0; m.reachable = re != 0;
   std::uint64_t pb=0; if(!r.read_u64(pb)) return std::nullopt; m.publisher = WorkerBootId(pb);
-  return m;
+  return whole(r, m);
 }
 inline void encode_heartbeat(ByteWriter& w, const HeartbeatMsg& m) {
   w.write_u64(m.target.value()); w.write_u16(static_cast<std::uint16_t>(m.lifecycle));
@@ -301,12 +310,12 @@ inline void encode_heartbeat(ByteWriter& w, const HeartbeatMsg& m) {
   w.write_u64(m.latency_ns); w.write_u64(m.throughput_bps); w.write_f64(m.confidence);
 }
 inline std::optional<HeartbeatMsg> decode_heartbeat(ByteReader& r) {
-  HeartbeatMsg m; std::uint64_t t=0; std::uint16_t lc=0; std::uint8_t re=0;
-  if (!r.read_u64(t) || !r.read_u16(lc) || !r.read_u8(re)) return std::nullopt;
-  m.target = NearMemoryTargetId(t); m.lifecycle = static_cast<TargetLifecycle>(lc); m.reachable = re != 0;
+  HeartbeatMsg m; std::uint64_t t=0; std::uint16_t lc=0;
+  if (!r.read_u64(t) || !r.read_u16(lc) || !r.read_bool(m.reachable)) return std::nullopt;
+  m.target = NearMemoryTargetId(t); m.lifecycle = static_cast<TargetLifecycle>(lc);
   if (!valid_enum(m.lifecycle)) return std::nullopt;
   if (!r.read_u64(m.queue_depth) || !r.read_u64(m.latency_ns) || !r.read_u64(m.throughput_bps) || !r.read_f64(m.confidence)) return std::nullopt;
-  return m;
+  return whole(r, m);
 }
 inline void encode_dispatch(ByteWriter& w, const DispatchMsg& m) {
   w.write_u64(m.plan.value()); w.write_u64(m.plan_gen.value());
@@ -334,22 +343,23 @@ inline std::optional<DispatchMsg> decode_dispatch(ByteReader& r) {
   if (!r.read_u64(v)) return std::nullopt; m.dataset_gen = DatasetGeneration(v);
   if (!r.read_u64(v)) return std::nullopt; m.region_gen = DataRegionGeneration(v);
   if (!r.read_u64(v)) return std::nullopt; m.operation_gen = OperationGeneration(v);
-  std::uint8_t hp=0; if(!r.read_u8(hp)) return std::nullopt; m.has_program = hp != 0;
+  if(!r.read_bool(m.has_program)) return std::nullopt;
   if (m.has_program) { if(!r.read_u64(v)) return std::nullopt; m.program_gen = ProgramGeneration(v); }
-  std::uint16_t oc=0,dt=0,rc=0; std::uint8_t idem=0,rv=0;
-  if(!r.read_u16(oc)||!r.read_u16(dt)||!r.read_u16(rc)||!r.read_u8(idem)||!r.read_u8(rv)) return std::nullopt;
+  std::uint16_t oc=0,dt=0,rc=0;
+  if(!r.read_u16(oc)||!r.read_u16(dt)||!r.read_u16(rc)||!r.read_bool(m.idempotent)||!r.read_bool(m.require_verification)) return std::nullopt;
   m.op_class = static_cast<OperationClass>(oc); m.data_type = static_cast<DataType>(dt);
-  m.retry_class = static_cast<RetryClass>(rc); m.idempotent = idem != 0; m.require_verification = rv != 0;
+  m.retry_class = static_cast<RetryClass>(rc);
+  if (!valid_enum(m.op_class) || !valid_enum(m.data_type) || !valid_enum(m.retry_class)) return std::nullopt;
   if (!r.read_blob(m.payload)) return std::nullopt;
-  return m;
+  return whole(r, m);
 }
 inline void encode_dispatch_ack(ByteWriter& w, const DispatchAckMsg& m) {
   w.write_u64(m.dispatch.value()); w.write_u8(m.accepted?1:0); w.write_string(m.note);
 }
 inline std::optional<DispatchAckMsg> decode_dispatch_ack(ByteReader& r) {
-  DispatchAckMsg m; std::uint64_t d=0; std::uint8_t a=0;
-  if(!r.read_u64(d)||!r.read_u8(a)||!r.read_string(m.note)) return std::nullopt;
-  m.dispatch = DispatchId(d); m.accepted = a != 0; return m;
+  DispatchAckMsg m; std::uint64_t d=0;
+  if(!r.read_u64(d)||!r.read_bool(m.accepted)||!r.read_string(m.note)) return std::nullopt;
+  m.dispatch = DispatchId(d); return whole(r, m);
 }
 inline void encode_result(ByteWriter& w, const ResultMsg& m) {
   w.write_u64(m.plan.value()); w.write_u64(m.plan_gen.value());
@@ -376,23 +386,23 @@ inline std::optional<ResultMsg> decode_result(ByteReader& r) {
   if (!r.read_u64(v)) return std::nullopt; m.operation_gen = OperationGeneration(v);
   if (!r.read_u64(v)) return std::nullopt; m.result_gen = ResultGeneration(v);
   if (!r.read_blob(m.output) || !r.read_string(m.output_digest)) return std::nullopt;
-  std::uint8_t un=0; if(!r.read_u8(un)||!r.read_string(m.note)) return std::nullopt;
-  m.unknown = un != 0; return m;
+  if(!r.read_bool(m.unknown)||!r.read_string(m.note)) return std::nullopt;
+  return whole(r, m);
 }
 inline void encode_commit_ack(ByteWriter& w, const CommitAckMsg& m) {
   w.write_u64(m.plan.value()); w.write_u64(m.dispatch.value()); w.write_u8(m.committed?1:0); w.write_string(m.note);
 }
 inline std::optional<CommitAckMsg> decode_commit_ack(ByteReader& r) {
-  CommitAckMsg m; std::uint64_t p=0,d=0; std::uint8_t c=0;
-  if(!r.read_u64(p)||!r.read_u64(d)||!r.read_u8(c)||!r.read_string(m.note)) return std::nullopt;
-  m.plan = ExecutionPlanId(p); m.dispatch = DispatchId(d); m.committed = c != 0; return m;
+  CommitAckMsg m; std::uint64_t p=0,d=0;
+  if(!r.read_u64(p)||!r.read_u64(d)||!r.read_bool(m.committed)||!r.read_string(m.note)) return std::nullopt;
+  m.plan = ExecutionPlanId(p); m.dispatch = DispatchId(d); return whole(r, m);
 }
 inline void encode_error(ByteWriter& w, const ErrorMsg& m) { w.write_string(m.code); w.write_string(m.message); }
-inline std::optional<ErrorMsg> decode_error(ByteReader& r) { ErrorMsg m; if(!r.read_string(m.code)||!r.read_string(m.message)) return std::nullopt; return m; }
+inline std::optional<ErrorMsg> decode_error(ByteReader& r) { ErrorMsg m; if(!r.read_string(m.code)||!r.read_string(m.message)) return std::nullopt; return whole(r, m); }
 inline void encode_shutdown(ByteWriter& w, const ShutdownMsg& m) { w.write_string(m.reason); }
-inline std::optional<ShutdownMsg> decode_shutdown(ByteReader& r) { ShutdownMsg m; if(!r.read_string(m.reason)) return std::nullopt; return m; }
+inline std::optional<ShutdownMsg> decode_shutdown(ByteReader& r) { ShutdownMsg m; if(!r.read_string(m.reason)) return std::nullopt; return whole(r, m); }
 inline void encode_revalidate(ByteWriter& w, const RevalidateMsg& m) { w.write_u64(m.target.value()); }
-inline std::optional<RevalidateMsg> decode_revalidate(ByteReader& r) { RevalidateMsg m; std::uint64_t t=0; if(!r.read_u64(t)) return std::nullopt; m.target = NearMemoryTargetId(t); return m; }
+inline std::optional<RevalidateMsg> decode_revalidate(ByteReader& r) { RevalidateMsg m; std::uint64_t t=0; if(!r.read_u64(t)) return std::nullopt; m.target = NearMemoryTargetId(t); return whole(r, m); }
 
 // ---- Controller (client) messages. ----
 struct ClientRegisterOperationMsg { OperationSpec op; };
@@ -448,14 +458,14 @@ inline std::optional<OperationSpec> decode_operation_fields(ByteReader& r) {
   if (!r.read_u64(op.shape.alignment)) return std::nullopt;
   if (!r.read_u64(op.input_bytes) || !r.read_u64(op.output_bytes) || !r.read_u64(op.workspace_bytes)) return std::nullopt;
   std::uint16_t odt = 0; if (!r.read_u16(odt)) return std::nullopt; op.output_data_type = static_cast<DataType>(odt);
-  std::uint8_t det = 0; if (!r.read_u8(det)) return std::nullopt; op.determinism_required = det != 0;
+  if (!r.read_bool(op.determinism_required)) return std::nullopt;
   if (!r.read_u64(op.max_tolerated_latency_ns) || !r.read_u64(op.required_throughput_bps)) return std::nullopt;
   std::uint16_t ig = 0; if (!r.read_u16(ig)) return std::nullopt; op.integrity = static_cast<IntegrityRequirement>(ig);
   std::uint16_t rc = 0; if (!r.read_u16(rc)) return std::nullopt; op.retry_class = static_cast<RetryClass>(rc);
   if (!r.read_u64(v)) return std::nullopt; op.policy = PolicyId(v);
   if (!r.read_u64(v)) return std::nullopt; op.policy_generation = PolicyGeneration(v);
-  std::uint8_t hp = 0; if (!r.read_u8(hp)) return std::nullopt;
-  if (hp != 0) {
+  bool hp = false; if (!r.read_bool(hp)) return std::nullopt;
+  if (hp) {
     if (!r.read_u64(v)) return std::nullopt; op.program = KernelOrProgramId(v);
     if (!r.read_u64(v)) return std::nullopt; op.program_generation = ProgramGeneration(v);
   }
@@ -469,14 +479,14 @@ inline std::optional<OperationSpec> decode_operation_fields(ByteReader& r) {
 
 inline void encode_client_register_op(ByteWriter& w, const ClientRegisterOperationMsg& m) { encode_operation_fields(w, m.op); }
 inline std::optional<ClientRegisterOperationMsg> decode_client_register_op(ByteReader& r) {
-  ClientRegisterOperationMsg m; auto op = decode_operation_fields(r); if (!op) return std::nullopt; m.op = *op; return m;
+  ClientRegisterOperationMsg m; auto op = decode_operation_fields(r); if (!op) return std::nullopt; m.op = *op; return whole(r, m);
 }
 inline void encode_client_plan(ByteWriter& w, const ClientPlanMsg& m) { w.write_u64(m.op.value()); }
-inline std::optional<ClientPlanMsg> decode_client_plan(ByteReader& r) { ClientPlanMsg m; std::uint64_t v=0; if(!r.read_u64(v)) return std::nullopt; m.op = OperationId(v); return m; }
+inline std::optional<ClientPlanMsg> decode_client_plan(ByteReader& r) { ClientPlanMsg m; std::uint64_t v=0; if(!r.read_u64(v)) return std::nullopt; m.op = OperationId(v); return whole(r, m); }
 inline void encode_client_dispatch(ByteWriter& w, const ClientDispatchMsg& m) { w.write_u64(m.plan.value()); }
-inline std::optional<ClientDispatchMsg> decode_client_dispatch(ByteReader& r) { ClientDispatchMsg m; std::uint64_t v=0; if(!r.read_u64(v)) return std::nullopt; m.plan = ExecutionPlanId(v); return m; }
+inline std::optional<ClientDispatchMsg> decode_client_dispatch(ByteReader& r) { ClientDispatchMsg m; std::uint64_t v=0; if(!r.read_u64(v)) return std::nullopt; m.plan = ExecutionPlanId(v); return whole(r, m); }
 inline void encode_client_get_result(ByteWriter& w, const ClientGetResultMsg& m) { w.write_u64(m.plan.value()); }
-inline std::optional<ClientGetResultMsg> decode_client_get_result(ByteReader& r) { ClientGetResultMsg m; std::uint64_t v=0; if(!r.read_u64(v)) return std::nullopt; m.plan = ExecutionPlanId(v); return m; }
+inline std::optional<ClientGetResultMsg> decode_client_get_result(ByteReader& r) { ClientGetResultMsg m; std::uint64_t v=0; if(!r.read_u64(v)) return std::nullopt; m.plan = ExecutionPlanId(v); return whole(r, m); }
 
 inline void encode_client_reply(ByteWriter& w, const ClientReplyMsg& m) {
   w.write_u8(m.ok ? 1 : 0); w.write_u64(m.plan.value());
@@ -486,16 +496,18 @@ inline void encode_client_reply(ByteWriter& w, const ClientReplyMsg& m) {
   w.write_u64(m.output_bytes); w.write_string(m.output_digest); w.write_string(m.note);
 }
 inline std::optional<ClientReplyMsg> decode_client_reply(ByteReader& r) {
-  ClientReplyMsg m; std::uint8_t ok=0; std::uint64_t v=0;
-  if (!r.read_u8(ok) || !r.read_u64(v)) return std::nullopt;
-  m.ok = ok != 0; m.plan = ExecutionPlanId(v);
+  ClientReplyMsg m; std::uint64_t v=0;
+  if (!r.read_bool(m.ok) || !r.read_u64(v)) return std::nullopt;
+  m.plan = ExecutionPlanId(v);
   std::uint16_t d=0; if(!r.read_u16(d)) return std::nullopt; m.decision = static_cast<Decision>(d);
-  std::uint8_t cr=0,co=0,am=0; std::uint16_t vf=0;
-  if(!r.read_u8(cr)||!r.read_u8(co)||!r.read_u8(am)||!r.read_u16(vf)) return std::nullopt;
-  m.created = cr != 0; m.committed = co != 0; m.ambiguous = am != 0;
+  std::uint16_t vf=0;
+  if(!r.read_bool(m.created)||!r.read_bool(m.committed)||!r.read_bool(m.ambiguous)||!r.read_u16(vf)) return std::nullopt;
   m.verification = static_cast<VerifyState>(vf);
+  if (!valid_enum(m.decision) || !valid_enum(m.verification)) return std::nullopt;
   if(!r.read_u64(m.output_bytes)||!r.read_string(m.output_digest)||!r.read_string(m.note)) return std::nullopt;
-  return m;
+  return whole(r, m);
 }
 
 }  // namespace nmc
+
+#pragma pop_macro("ERROR")

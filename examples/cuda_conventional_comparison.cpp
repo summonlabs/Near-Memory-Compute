@@ -6,8 +6,7 @@
 int main() {
   using namespace nmc;
   SystemDiscovery disc = discover_system();
-  bool gpu = false;
-  for (auto& g : disc.gpus) gpu = gpu || (g.name.find("RTX") != std::string::npos);
+  const bool gpu = !disc.gpus.empty();
   // The near-memory candidate is SYNTHETIC; the CUDA GPU is a REAL conventional path. They are
   // never conflated. The runtime decides between near-memory and conventional deterministically.
   nmc_example::Demo d;

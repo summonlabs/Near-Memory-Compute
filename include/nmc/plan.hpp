@@ -33,6 +33,7 @@ struct ExecutionPlan {
   RetryClass retry_class = RetryClass::NON_RETRYABLE;
   Decision decision = Decision::MOVEMENT_REQUIRED;
   std::vector<std::string> notes;
+  std::uint64_t sequence = 0;               // order of creation; the bounded history keeps the latest
 };
 
 }  // namespace nmc

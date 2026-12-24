@@ -85,7 +85,7 @@ int main() {
 
     // Dispatch + commit each plan (in-process; the backend execution is timed separately).
     auto t4 = Clock::now();
-    std::uint64_t backend_ms = 0;
+    std::chrono::nanoseconds backend{0};  // single executions take less than a millisecond
     std::size_t committed = 0;
     for (auto pid : plans) {
       DispatchId d = DispatchId::make(); AttemptId a = AttemptId::make();
@@ -97,7 +97,7 @@ int main() {
       auto b0 = Clock::now();
       auto r = host_local_execute(req);
       auto b1 = Clock::now();
-      backend_ms += ms_since(b0, b1);
+      backend += b1 - b0;
       ResultMsg rm;
       rm.plan = msg.plan; rm.plan_gen = msg.plan_gen; rm.dispatch = msg.dispatch; rm.attempt = msg.attempt;
       rm.target = msg.target; rm.target_gen = msg.target_gen; rm.worker_boot = msg.worker_boot;
@@ -107,10 +107,12 @@ int main() {
       if (c.apply_result(rm)) ++committed;
     }
     auto t5 = Clock::now();
+    const auto backend_ms = std::chrono::duration_cast<std::chrono::milliseconds>(backend).count();
 
     std::printf("%zu, %llu, %zu, %llu, (dispatch+commit)=%llu ms / %zu committed, backend_execution=%llu ms\n",
                 scale, (unsigned long long)plan_ms, created, (unsigned long long)reserve_ms,
                 (unsigned long long)ms_since(t4, t5), committed, (unsigned long long)backend_ms);
+    if (created != scale || committed != scale) { std::printf("work is missing\n"); return 1; }
   }
   return 0;
 }

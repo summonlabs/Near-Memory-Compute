@@ -8,9 +8,7 @@
 #include "nmc/checksum.hpp"
 #include "nmc/util.hpp"
 
-// Windows file APIs for atomic replacement.
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "state_file.hpp"
 
 namespace nmc {
 
@@ -54,12 +52,17 @@ void compute_payload_crc(uint32_t magic, uint16_t version, uint64_t len,
   out_crc = c.digest();
 }
 
-Result<std::vector<std::uint8_t>> build_envelope(const PersistentStore::EncodeFn& encode) {
+Result<std::vector<std::uint8_t>> build_envelope(const PersistentStore::EncodeFn& encode,
+                                                 const PersistentStore::DecodeFn& check) {
   ByteWriter w;
   encode(w);
   std::vector<std::uint8_t> payload = w.take();
   if (payload.size() > PersistentStore::kMaxPayload) {
     return make_error("E_PERSIST_OVERSIZE", "serialized payload exceeds maximum size");
+  }
+  if (check) {
+    ByteReader r(payload.data(), payload.size());
+    if (!check(r) || !r.at_end()) return make_error("E_PERSIST_DECODE", "the state could not be loaded again");
   }
   ByteWriter out;
   out.write_u32(PersistentStore::kMagic);
@@ -75,35 +78,10 @@ Result<std::vector<std::uint8_t>> build_envelope(const PersistentStore::EncodeFn
 
 }  // namespace
 
-Result<void> PersistentStore::save(const std::filesystem::path& path, const EncodeFn& encode) const {
-  auto built = build_envelope(encode);
+Result<void> PersistentStore::save(const std::filesystem::path& path, const EncodeFn& encode, const DecodeFn& check) const {
+  auto built = build_envelope(encode, check);
   if (!built) return built.error();
-
-  const std::filesystem::path tmp = path.string() + ".tmp";
-  HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                         FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h == INVALID_HANDLE_VALUE) {
-    return make_error("E_PERSIST_WRITE", "cannot create temp persistence file");
-  }
-  const auto& bytes = built.value();
-  bool ok = true;
-  DWORD written = 0;
-  if (!bytes.empty() &&
-      (!WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) ||
-       written != bytes.size())) {
-    ok = false;
-  }
-  if (ok) ok = (FlushFileBuffers(h) != FALSE);
-  CloseHandle(h);
-  if (!ok) {
-    DeleteFileW(tmp.c_str());
-    return make_error("E_PERSIST_WRITE", "failure writing temp persistence file");
-  }
-  // Atomically replace the destination.
-  if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    DeleteFileW(tmp.c_str());
-    return make_error("E_PERSIST_REPLACE", "atomic replace failed");
-  }
+  if (const char* failed = state_file::save(path, built.value())) return make_error("E_PERSIST_WRITE", failed);
   return Result<void>();
 }
 
@@ -116,7 +94,7 @@ Result<void> PersistentStore::load(const std::filesystem::path& path, const Deco
   if (!r.read_u32(env.magic)) return make_error("E_PERSIST_MAGIC", "truncated header");
   if (env.magic != kMagic) return make_error("E_PERSIST_MAGIC", "bad magic");
   if (!r.read_u16(env.version)) return make_error("E_PERSIST_VERSION", "truncated version");
-  if (env.version != kFormatVersion) return make_error("E_PERSIST_VERSION", "unsupported format version");
+  if (env.version == 0 || env.version > kFormatVersion) return make_error("E_PERSIST_VERSION", "unsupported format version");
   if (!r.read_u64(env.payload_len)) return make_error("E_PERSIST_LEN", "truncated payload length");
   if (env.payload_len > kMaxPayload) return make_error("E_PERSIST_OVERSIZE", "payload too large");
   if (env.payload_len > r.remaining()) return make_error("E_PERSIST_TRUNC", "payload truncated");

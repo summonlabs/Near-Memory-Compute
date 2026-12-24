@@ -2,26 +2,12 @@
 #include "nmc/system_discovery.hpp"
 
 #include <cstdio>
-#include <map>
 #include <string>
 #include <vector>
 
 using namespace nmc;
 
 namespace {
-std::map<std::string, std::string> parse(int argc, char** argv) {
-  std::map<std::string, std::string> a;
-  for (int i = 1; i < argc; ++i) {
-    std::string s = argv[i];
-    if (s.rfind("--", 0) == 0) {
-      std::string k = s.substr(2);
-      if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) a[k] = argv[++i];
-      else a[k] = "1";
-    }
-  }
-  return a;
-}
-
 // Build a Coordinator with one bounded synthetic target, a valid dataset/region, current data
 // evidence, and a large operation so a near-memory plan can be produced.
 void setup_demo(Coordinator& c, NearMemoryTargetId& target, DataRegionId& region, DatasetId& dataset, OperationId& op) {
@@ -70,7 +56,7 @@ void setup_demo(Coordinator& c, NearMemoryTargetId& target, DataRegionId& region
 
 int main(int argc, char** argv) {
   std::string cmd = (argc > 1) ? argv[1] : "help";
-  auto args = parse(argc, argv);
+  if (argc > 2) { std::fprintf(stderr, "%s takes no arguments: %s\n", cmd.c_str(), argv[2]); return 2; }
 
   if (cmd == "discover") {
     SystemDiscovery d = discover_system();
@@ -143,6 +129,6 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  std::printf("unknown command: %s\n", cmd.c_str());
-  return 1;
+  std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());
+  return 2;
 }

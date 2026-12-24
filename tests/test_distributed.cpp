@@ -11,14 +11,9 @@ using namespace nmc;
 
 namespace {
 
-const std::filesystem::path kRoot = std::filesystem::temp_directory_path() / "nmc_distributed";
-
-// The coordinator/worker executables are at <build>/<Config>, derived from the test's own path.
-std::filesystem::path g_build_root;
-std::string g_config;
-std::filesystem::path exe_path(const char* name) {
-  return g_build_root / g_config / name;
-}
+// Of this run alone, so that two builds can be tested at the same time.
+const std::filesystem::path kRoot = std::filesystem::temp_directory_path() /
+    ("nmc_distributed_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
 
 Result<TcpSocket> connect_client(uint16_t port) {
   return tcp_connect("127.0.0.1", port);
@@ -72,7 +67,7 @@ uint16_t start_coordinator(proc::Child& coordinator, const std::string& persist,
   std::vector<std::string> args = {"--port", "0"};
   if (!persist.empty()) { args.push_back("--persist"); args.push_back(persist); }
   if (epoch) { args.push_back("--epoch"); args.push_back(std::to_string(epoch)); }
-  auto sp = proc::spawn(exe_path("nmc-coordinator.exe").string(), args, true);
+  auto sp = proc::spawn(NMC_COORDINATOR_EXE, args, true);
   if (!sp) { std::printf("  spawn coordinator failed: %s\n", sp.error().message.c_str()); return 0; }
   coordinator = std::move(sp.value());
   std::string line;
@@ -89,11 +84,10 @@ void start_worker(proc::Child& worker, uint16_t port, const std::string& name, b
   if (hold) args.push_back("--hold-result");
   args.push_back("--dataset-id"); args.push_back(std::to_string(dataset));
   args.push_back("--region-id"); args.push_back(std::to_string(region));
-  auto sp = proc::spawn(exe_path("nmc-worker.exe").string(), args, true);
+  auto sp = proc::spawn(NMC_WORKER_EXE, args, true);
   if (!sp) { std::printf("  spawn worker failed\n"); return; }
   worker = std::move(sp.value());
-  std::string line;
-  worker.read_line(line);  // "WORKER <name> boot=..."
+  CHECK(worker.wait_line("READY "));  // the coordinator has dealt with everything it published
 }
 
 }  // namespace
@@ -132,7 +126,7 @@ NMC_TEST(distributed_worker_death_reincarnation) {
   // Kill worker A as a real OS process; retain and verify the handle/PID used.
   bool killed = workerA.stop(1);
   CHECK(killed);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CHECK(coordinator.wait_line("WORKER-ENDED "));
 
   // The old boot's authority is fenced: a fresh plan for the same data must NOT be eligible.
   OperationId op2 = OperationId::make();
@@ -145,7 +139,6 @@ NMC_TEST(distributed_worker_death_reincarnation) {
   // Reincarnate: A-prime with a fresh WorkerBootId republishes current evidence.
   proc::Child workerA2;
   start_worker(workerA2, port, "A-prime", true, 1000, 1001, false);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
   OperationId op3 = OperationId::make();
   auto r3 = register_op(c, make_op(op3, 1000, 1001), corr);
   CHECK(r3.has_value() && r3.value().ok);
@@ -172,7 +165,6 @@ NMC_TEST(distributed_coordinator_restart) {
   CHECK(port != 0);
   proc::Child worker;
   start_worker(worker, port, "A", true, 2000, 2001, false);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
   auto client = connect_client(port);
   CHECK(client.has_value());
   TcpSocket c = std::move(client.value());
@@ -191,7 +183,6 @@ NMC_TEST(distributed_coordinator_restart) {
   bool killed = coordinator.stop(1);
   CHECK(killed);
   worker.stop(1);
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
   // Restart: new coordinator process, epoch advances past the saved epoch.
   proc::Child coordinator2;
@@ -200,7 +191,6 @@ NMC_TEST(distributed_coordinator_restart) {
   // Fresh worker registers on the new epoch.
   proc::Child worker2;
   start_worker(worker2, port2, "B", true, 2000, 2001, false);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
   auto client2 = connect_client(port2);
   CHECK(client2.has_value());
   TcpSocket c2 = std::move(client2.value());
@@ -234,7 +224,6 @@ NMC_TEST(distributed_ack_loss_outcome_unknown) {
   CHECK(port != 0);
   proc::Child worker;
   start_worker(worker, port, "A", true, 3000, 3001, true /* hold result */);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
   auto client = connect_client(port);
   CHECK(client.has_value());
   TcpSocket c = std::move(client.value());
@@ -257,7 +246,7 @@ NMC_TEST(distributed_ack_loss_outcome_unknown) {
 
   // Sever the connection: kill the worker, so the coordinator sees a disconnect and must mark
   // the outcome UNKNOWN rather than inventing success.
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  CHECK(worker.wait_line("WORKER A executed but withheld"));
   worker.stop(1);
   auto reply = fres.get();
   dispatcher.join();
@@ -267,11 +256,4 @@ NMC_TEST(distributed_ack_loss_outcome_unknown) {
   std::filesystem::remove(persist);
 }
 
-int main(int argc, char** argv) {
-  (void)argc;
-  // The test exe lives at <build>/tests/<Config>; the project build root is two levels up.
-  std::filesystem::path here = std::filesystem::path(argv[0]).parent_path();
-  g_config = here.filename().string();
-  g_build_root = here / ".." / "..";
-  return tst::run_all();
-}
+int main() { return tst::run_all(); }

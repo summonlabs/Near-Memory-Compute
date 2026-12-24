@@ -67,6 +67,8 @@ inline std::vector<StaleReason> validate_completion_against_plan(
   if (completion.plan != plan.plan) reasons.push_back({"plan", "completion plan id mismatch"});
   if (completion.plan_generation != plan.plan_generation)
     reasons.push_back({"plan_generation", "completion plan generation mismatch"});
+  if (completion.target != s.target) reasons.push_back({"target", "completion target mismatch"});
+  if (completion.result_generation.is_null()) reasons.push_back({"result_generation", "completion without a result generation"});
   if (completion.target_generation != s.target_generation)
     reasons.push_back({"target_generation", "completion target generation mismatch"});
   if (completion.worker_boot != s.worker_boot)

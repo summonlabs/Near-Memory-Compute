@@ -9,6 +9,11 @@
 #include "nmc/enums.hpp"
 #include "nmc/policy.hpp"
 #include "nmc/target.hpp"
+#include "nmc/util.hpp"
+
+// windows.h defines near as nothing.
+#pragma push_macro("near")
+#undef near
 
 namespace nmc {
 
@@ -92,31 +97,35 @@ inline EconomicTerms evaluate_terms(const TransferEstimate& tr, const ComputeCos
 
 // Decide between near-memory and conventional based on deterministic cost comparison.
 // Returns ~0 cost differences: a lower total wins. Unknown-bandwidth transfer is penalized by
-// a synthesis penalty so it cannot be treated as free.
+// a synthesis penalty so it cannot be treated as free. A positive bias accepts a near-memory
+// cost that is higher by that fraction of the conventional one, a negative one asks for a gain.
 inline EconomicsResult choose_path(const TransferEstimate& tr, const ComputeCostEstimate& conv,
-                                   const ComputeCostEstimate& near) {
+                                   const ComputeCostEstimate& near, double near_memory_bias = 0.0) {
   EconomicTerms t = evaluate_terms(tr, conv, near);
 
   const std::uint64_t kSynthesisPenaltyNs = 1'000'000ull;  // 1 ms: unknown link assumed > present setup
   std::uint64_t conv_total = 0;
-  conv_total += t.staging_ns + t.serialization_ns + t.registration_ns;
-  conv_total += t.conventional_execution_ns;
+  for (const std::uint64_t part : {t.staging_ns, t.serialization_ns, t.registration_ns, t.conventional_execution_ns})
+    conv_total = saturating_add_u64(conv_total, part);
   if (tr.bandwidth_bps > 0) {
-    conv_total += t.transfer_latency_ns;
-    conv_total += t.transfer_bytes_time_ns;
+    conv_total = saturating_add_u64(conv_total, t.transfer_latency_ns);
+    conv_total = saturating_add_u64(conv_total, t.transfer_bytes_time_ns);
   } else {
     // Unknown link width is a real, non-free cost; apply a fixed synthesis penalty.
-    conv_total += kSynthesisPenaltyNs;
+    conv_total = saturating_add_u64(conv_total, kSynthesisPenaltyNs);
   }
 
   std::uint64_t near_total = 0;
-  near_total += t.near_setup_ns + t.near_execution_ns + t.near_queue_delay_ns + t.result_transfer_ns;
+  for (const std::uint64_t part : {t.near_setup_ns, t.near_execution_ns, t.near_queue_delay_ns, t.result_transfer_ns})
+    near_total = saturating_add_u64(near_total, part);
 
   EconomicsResult r;
   r.movement_avoided_bytes = t.data_bytes_to_move;
   r.near_total_ns = near_total;
   r.conventional_total_ns = conv_total;
-  const bool near_beneficial = near_total <= conv_total;
+  const bool near_beneficial = near_memory_bias == 0.0
+      ? near_total <= conv_total
+      : static_cast<long double>(near_total) <= static_cast<long double>(conv_total) * (1.0L + near_memory_bias);
   r.near_memory_judged_beneficial = near_beneficial;
 
   if (near_beneficial) {
@@ -147,3 +156,5 @@ inline EconomicsResult choose_path(const TransferEstimate& tr, const ComputeCost
 }
 
 }  // namespace nmc
+
+#pragma pop_macro("near")

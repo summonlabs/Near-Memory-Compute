@@ -9,7 +9,6 @@
 #include <winsock2.h>
 #include "proc.hpp"
 
-#include <filesystem>
 
 using namespace nmc;
 
@@ -17,12 +16,8 @@ namespace {
 
 constexpr std::uint64_t kGiB = 1024ull * 1024 * 1024;
 
-std::filesystem::path g_build_root;
-std::string g_config;
-std::filesystem::path exe_path(const char* name) { return g_build_root / g_config / name; }
-
 uint16_t start_coordinator(proc::Child& coordinator) {
-  auto sp = proc::spawn(exe_path("nmc-coordinator.exe").string(), {"--port", "0"}, true);
+  auto sp = proc::spawn(NMC_COORDINATOR_EXE, {"--port", "0"}, true);
   if (!sp) { std::printf("  spawn coordinator failed: %s\n", sp.error().message.c_str()); return 0; }
   coordinator = std::move(sp.value());
   std::string line;
@@ -156,11 +151,4 @@ NMC_TEST(evidence_publisher_is_the_sending_worker) {
   coordinator.stop(1);
 }
 
-int main(int argc, char** argv) {
-  (void)argc;
-  // The test exe lives at <build>/tests/<Config>; the coordinator at <build>/<Config>.
-  std::filesystem::path here = std::filesystem::path(argv[0]).parent_path();
-  g_config = here.filename().string();
-  g_build_root = here / ".." / "..";
-  return tst::run_all();
-}
+int main() { return tst::run_all(); }

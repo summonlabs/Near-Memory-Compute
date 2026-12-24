@@ -10,6 +10,18 @@
 
 namespace proc {
 
+// Whatever a test started ends with the test, however that ends.
+inline HANDLE job() {
+  static const HANDLE j = [] {
+    const HANDLE h = CreateJobObjectA(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(h, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    return h;
+  }();
+  return j;
+}
+
 struct Child {
   PROCESS_INFORMATION pi{};
   HANDLE stdout_read = INVALID_HANDLE_VALUE;
@@ -51,6 +63,13 @@ struct Child {
     }
     return true;
   }
+  // Waits for the next line that starts so; false when the process ends without it.
+  bool wait_line(const std::string& prefix) noexcept {
+    std::string line;
+    while (read_line(line))
+      if (line.rfind(prefix, 0) == 0) return true;
+    return false;
+  }
 };
 
 inline std::string quote_arg(const std::string& a) {
@@ -82,10 +101,15 @@ inline nmc::Result<Child> spawn(const std::string& exe, const std::vector<std::s
   std::vector<char> cmdline(cmd.begin(), cmd.end());
   cmdline.push_back('\0');
   BOOL ok = CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
-                           CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                           CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
                            nullptr, nullptr, &si, &c.pi);
   if (redirect && write_end != INVALID_HANDLE_VALUE) CloseHandle(write_end);
-  if (!ok) return nmc::make_error("E_SPAWN", "CreateProcess failed: " + std::to_string(GetLastError()));
+  if (!ok) {
+    if (redirect) CloseHandle(c.stdout_read);
+    return nmc::make_error("E_SPAWN", "cannot start " + exe);
+  }
+  AssignProcessToJobObject(job(), c.pi.hProcess);
+  ResumeThread(c.pi.hThread);
   c.started = true;
   c.redirected = redirect;
   return c;

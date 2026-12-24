@@ -8,9 +8,8 @@ int main() {
   std::printf("drain: begin_drain -> %d\n", (int)d.c.begin_drain(d.target).has_value());
   auto op = d.make_sum_op(8ull << 30);
   auto out = d.c.plan(op);
-  if (out && out.value().created) {
-    ExecutionPlanId pid = out.value().plan.id;
-    std::printf("drain: reserve during drain -> ok=%d\n", (int)d.c.reserve(pid).has_value());
-  }
-  return 0;
+  if (!out || !out.value().created) return 1;
+  const bool admitted = d.c.reserve(out.value().plan.id).has_value();
+  std::printf("drain: reserve during drain -> ok=%d\n", (int)admitted);
+  return admitted ? 1 : 0;
 }

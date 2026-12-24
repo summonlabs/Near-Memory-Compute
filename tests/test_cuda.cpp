@@ -89,7 +89,7 @@ NMC_TEST(cuda_stale_authority_rejected_before_gpu) {
   // Advance the epoch -> stale authority. A dispatch must be rejected before any launch.
   c.advance_epoch();
   // Also fence the worker so the target requires revalidation.
-  CHECK(c.fence_worker(WorkerBootId::make()) || true);  // fence (boot unknown is no-op for state)
+  CHECK(c.fence_worker(WorkerBootId::make()).has_value());  // an unknown boot changes nothing else
   DispatchId d = DispatchId::make(); AttemptId a = AttemptId::make();
   auto dop = c.prepare_dispatch(pid, d, a);
   CHECK(!dop.has_value());  // stale authority blocks dispatch

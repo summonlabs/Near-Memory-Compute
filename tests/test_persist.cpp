@@ -26,7 +26,7 @@ void build_committed(Coordinator& c, NearMemoryTargetId& target, ExecutionPlanId
   RegisterTargetMsg rt; rt.target = target; rt.generation = NearMemoryTargetGeneration(1);
   rt.provider = ProviderKind::SYNTHETIC; rt.kind = TargetKind::MEMORY_SIDE_PROCESSOR; rt.synthetic = true;
   rt.name = "t"; rt.ops = {OperationClass::SUM}; rt.data_types = {DataType::U8};
-  rt.layouts = {Layout::CONTIGUOUS}; rt.max_input_bytes = 1u<<30; rt.alignment = 1;
+  rt.layouts = {Layout::CONTIGUOUS}; rt.max_input_bytes = 16ull<<30; rt.alignment = 1;
   rt.concurrency = 2; rt.workspace = 1u<<20; rt.owner_boot = boot;
   c.apply_register_target(rt);
   CapabilityMsg cap; cap.target = target; cap.generation = CapabilityGeneration(1);

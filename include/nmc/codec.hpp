@@ -34,6 +34,13 @@ class ByteReader {
   bool read_u64(std::uint64_t& v) noexcept { return read_fixed(&v, 8); }
   bool read_i64(std::int64_t& v) noexcept { return read_fixed(&v, 8); }
   bool read_f64(double& v) noexcept { return read_fixed(&v, 8); }
+  // A flag is 0 or 1; nothing else is one.
+  bool read_bool(bool& v) noexcept {
+    std::uint8_t b = 0;
+    if (!read_u8(b) || b > 1) return false;
+    v = b == 1;
+    return true;
+  }
 
   // Read n bytes into an opaque span over the source buffer (no copy).
   bool read_span(std::span<const std::uint8_t>& span, std::size_t n) noexcept {

@@ -23,7 +23,8 @@ int cuda_device_count() {
 
 std::vector<std::uint8_t> cuda_reduce_u8(const std::vector<std::uint8_t>& input) {
   std::vector<std::uint8_t> out;
-  if (input.empty() || cuda_device_count() == 0) return out;
+  // The kernel counts with int, including the last step beyond the end.
+  if (input.empty() || input.size() > (1u << 30) || cuda_device_count() == 0) return out;
   const int n = static_cast<int>(input.size());
   unsigned char* d_in = nullptr;
   unsigned long long* d_out = nullptr;

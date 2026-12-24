@@ -27,6 +27,8 @@ class TcpSocket {
 
   bool valid() const noexcept;
   void close() noexcept;
+  // Ends what any thread waits for on this socket; the socket stays open.
+  void shutdown() const noexcept;
   std::uint64_t native_handle() const noexcept;
 
   // Send exactly n bytes. Returns error on partial send / failure.
@@ -36,7 +38,7 @@ class TcpSocket {
 
  private:
   explicit TcpSocket(std::uint64_t native);
-  std::uint64_t handle_ = 0;  // INVALID_SOCKET == ~0
+  std::uint64_t handle_ = ~0ull;  // INVALID_SOCKET
   friend class TcpListener;
 };
 
@@ -55,7 +57,7 @@ class TcpListener {
   void close() noexcept;
 
  private:
-  std::uint64_t handle_ = 0;
+  std::uint64_t handle_ = ~0ull;  // INVALID_SOCKET
   std::uint16_t port_ = 0;
 };
 
@@ -78,7 +80,7 @@ Result<void> send_frame(TcpSocket& sock, FrameType type, std::span<const std::ui
 // Receive one frame, validating magic/version/type/payload length/checksum.
 FrameReceive recv_frame(TcpSocket& sock);
 
-// Global Winsock init. No-op after first call.
+// Global Winsock init. No-op while it is initialized; after net_cleanup it starts again.
 Result<void> net_init();
 void net_cleanup();
 

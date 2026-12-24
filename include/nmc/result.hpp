@@ -30,6 +30,7 @@ struct ExecutionResult {
   bool committed = false;      // only true once accepted by the coordinator
   bool ambiguous = false;      // true when OUTCOME_UNKNOWN
   std::string note;
+  std::uint64_t sequence = 0;  // order of arrival; the bounded history keeps the latest
 };
 
 }  // namespace nmc

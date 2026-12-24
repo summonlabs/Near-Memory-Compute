@@ -1,5 +1,10 @@
 @PACKAGE_INIT@
 
+include(CMakeFindDependencyMacro)
+if("@NMC_PACKAGE_NEEDS_CUDA@")
+  find_dependency(CUDAToolkit)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/NearMemoryComputeTargets.cmake")
 
 check_required_components(NearMemoryCompute)

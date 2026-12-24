@@ -17,6 +17,12 @@ endif()
 
 set(NMC_WARNINGS /W4 /WX /EHsc /permissive-)
 
+# Everything of the build is instrumented, or nothing: one library cannot serve both.
+if(NMC_ASAN)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address> $<$<COMPILE_LANGUAGE:CXX>:/Zi>)
+  add_link_options(/INCREMENTAL:NO)
+endif()
+
 add_library(near_memory_compute STATIC
   src/backend.cpp
   src/coordinator.cpp
@@ -34,20 +40,30 @@ target_compile_features(near_memory_compute PUBLIC cxx_std_20)
 target_compile_options(near_memory_compute PRIVATE ${NMC_WARNINGS})
 target_link_libraries(near_memory_compute PUBLIC ws2_32 dxgi)
 
-if(NMC_ASAN)
-  target_compile_options(near_memory_compute PRIVATE /fsanitize=address /Zi)
-  target_link_options(near_memory_compute PRIVATE /fsanitize=address)
-endif()
-
+set(NMC_INSTALL_TARGETS near_memory_compute)
+set(NMC_PACKAGE_NEEDS_CUDA OFF)
 if(NMC_BUILD_CUDA)
-  enable_language(CUDA)
-  if(CMAKE_CUDA_COMPILER)
+  include(CheckLanguage)
+  check_language(CUDA)
+  find_package(CUDAToolkit QUIET)
+  if(CMAKE_CUDA_COMPILER AND CUDAToolkit_FOUND)
+    if(NOT CMAKE_CUDA_ARCHITECTURES)
+      set(CMAKE_CUDA_ARCHITECTURES native)  # the default of the compiler is about to be removed
+    endif()
+    enable_language(CUDA)
     message(STATUS "CUDA compiler: ${CMAKE_CUDA_COMPILER}")
     add_library(near_memory_compute_cuda STATIC src/cuda_backend.cu)
-    target_include_directories(near_memory_compute_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(near_memory_compute_cuda PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:include>)
     target_compile_features(near_memory_compute_cuda PUBLIC cxx_std_20)
     target_compile_options(near_memory_compute_cuda PRIVATE -Xcompiler=/W4 -Xcompiler=/WX -Xcompiler=/EHsc)
-    target_link_libraries(near_memory_compute_cuda PUBLIC cudart)
+    target_link_libraries(near_memory_compute_cuda PUBLIC CUDA::cudart)
+    set_target_properties(near_memory_compute_cuda PROPERTIES EXPORT_NAME nmc_cuda)
+    list(APPEND NMC_INSTALL_TARGETS near_memory_compute_cuda)
+    set(NMC_PACKAGE_NEEDS_CUDA ON)
+  else()
+    message(STATUS "The optional CUDA backend is not built: no CUDA compiler for this generator")
   endif()
 endif()
 
@@ -84,7 +100,7 @@ set_target_properties(near_memory_compute PROPERTIES EXPORT_NAME nmc)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-install(TARGETS near_memory_compute EXPORT NearMemoryComputeTargets
+install(TARGETS ${NMC_INSTALL_TARGETS} EXPORT NearMemoryComputeTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstring>
 
 namespace nmc {
 
@@ -16,13 +15,22 @@ std::uint8_t byte_max(const std::uint8_t* p, std::size_t n) {
 std::uint64_t byte_sum(const std::uint8_t* p, std::size_t n) {
   std::uint64_t s = 0; for (std::size_t i = 0; i < n; ++i) s += p[i]; return s;
 }
+// Why a request cannot be executed, or nullptr. Both engines work on single bytes, and
+// nothing has no minimum or maximum.
+const char* refusal(const BackendRequest& req) {
+  if ((!req.input.data() && req.input_bytes != 0) || req.input_bytes != req.input.size()) return "input size mismatch";
+  if (req.data_type != DataType::U8) return "data type not supported";
+  if (req.input_bytes == 0 && (req.op_class == OperationClass::MIN || req.op_class == OperationClass::MAX))
+    return "no minimum or maximum of an empty input";
+  return nullptr;
+}
 }  // namespace
 
 BackendResult synthetic_execute(const BackendRequest& req) {
   BackendResult r;
   const std::uint8_t* p = req.input.data();
   std::size_t n = static_cast<std::size_t>(req.input_bytes);
-  if ((!p && n != 0) || (req.input_bytes != req.input.size())) { r.note = "input size mismatch"; return r; }
+  if (const char* why = refusal(req)) { r.note = why; return r; }
   std::size_t n0 = n;
   switch (req.op_class) {
     case OperationClass::SUM: case OperationClass::REDUCE: {
@@ -82,7 +90,7 @@ BackendResult host_local_execute(const BackendRequest& req) {
   BackendResult r;
   const std::uint8_t* p = req.input.data();
   std::size_t n = static_cast<std::size_t>(req.input_bytes);
-  if ((!p && n != 0) || (req.input_bytes != req.input.size())) { r.note = "input size mismatch"; return r; }
+  if (const char* why = refusal(req)) { r.note = why; return r; }
   auto t0 = std::chrono::steady_clock::now();
   switch (req.op_class) {
     case OperationClass::SUM: case OperationClass::REDUCE: {
@@ -112,8 +120,9 @@ BackendResult host_local_execute(const BackendRequest& req) {
     }
   }
   auto t1 = std::chrono::steady_clock::now();
-  r.execution_ns = static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+  // Shorter than one tick of the clock is not no time at all.
+  r.execution_ns = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()));
   r.digest = content_digest(std::span<const std::uint8_t>(r.output.data(), r.output.size()));
   r.ok = true;
   r.note = "real host-local result";

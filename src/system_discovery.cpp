@@ -1,8 +1,12 @@
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
-#include <windows.h>
 
 #include "nmc/system_discovery.hpp"
 
@@ -20,7 +24,9 @@ std::uint32_t highest_numa_node() {
   return 1;
 }
 
-std::uint64_t get_cache_bytes(LOGICAL_PROCESSOR_RELATIONSHIP rel) {
+// The size of all caches of one level together.
+std::uint64_t get_cache_bytes(BYTE level) {
+  constexpr LOGICAL_PROCESSOR_RELATIONSHIP rel = RelationCache;
   std::uint64_t bytes = 0;
   DWORD len = 0;
   GetLogicalProcessorInformationEx(rel, nullptr, &len);
@@ -30,7 +36,7 @@ std::uint64_t get_cache_bytes(LOGICAL_PROCESSOR_RELATIONSHIP rel) {
     return 0;
   for (DWORD off = 0; off < len;) {
     const auto* p = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
-    if (p->Relationship == rel && p->Cache.CacheSize > bytes) bytes = p->Cache.CacheSize;
+    if (p->Relationship == rel && p->Cache.Level == level) bytes += p->Cache.CacheSize;
     off += p->Size;
   }
   return bytes;
@@ -64,9 +70,8 @@ SystemDiscovery discover_system() {
   }
 
   d.cpu.numa_nodes = highest_numa_node();
-  d.cpu.l2_cache_bytes = get_cache_bytes(RelationCache);
-  // Approximate L3 as the largest cache; see below.
-  d.cpu.l3_cache_bytes = 0;
+  d.cpu.l2_cache_bytes = get_cache_bytes(2);
+  d.cpu.l3_cache_bytes = get_cache_bytes(3);
 
   // Memory.
   MEMORYSTATUSEX ms{};
@@ -86,7 +91,8 @@ SystemDiscovery discover_system() {
         if (hr == DXGI_ERROR_NOT_FOUND) break;
         if (FAILED(hr)) break;
         DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+        // A software renderer is no GPU.
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
           GpuInfo g;
           // Convert the WCHAR descriptor to UTF-8.
           int len = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nullptr, 0, nullptr, nullptr);
@@ -121,8 +127,7 @@ SystemDiscovery discover_system() {
               std::to_string(d.cpu.physical_cores) + " cores, " + std::to_string(d.cpu.numa_nodes) +
               " NUMA node(s); memory=" + std::to_string(d.memory.total_bytes / (1024 * 1024)) +
               " MiB; gpus=" + std::to_string(d.gpus.size());
-  if (d.gpus.size() == 1 && d.gpus.front().name.find("RTX") != std::string::npos)
-    d.summary += "; RTX CUDA-capable GPU detected";
+  for (const auto& g : d.gpus) d.summary += "; " + g.name;
   d.summary += "; physical near-memory compute hardware: UNSUPPORTED (none present)";
   return d;
 }

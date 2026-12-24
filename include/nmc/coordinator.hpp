@@ -9,6 +9,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -62,6 +63,9 @@ struct RuntimeState {
   std::map<ResultId, ExecutionResult> results;
   std::map<NearMemoryTargetId, ReservationState> reservations;
   std::map<WorkerId, WorkerSession> workers;
+  std::set<WorkerBootId> ended_boots;               // fenced or disconnected; they never come back
+  std::set<OperationId> dispatched_once;            // durable: may have run and must not run twice
+  std::uint64_t next_sequence = 1;
 };
 
 class Coordinator {
@@ -139,8 +143,16 @@ class Coordinator {
  private:
   Result<PlanOutput> plan_locked(const OperationId& op_id);
   std::vector<StaleReason> staleness_locked(const ExecutionPlan& plan) const;
+  std::vector<EligibilityReasonDetail> ineligible_locked(const OperationSpec& op, const Policy& policy,
+                                                         const TargetDefinition& target) const;
+  Result<void> dispatchable_locked(ExecutionPlan& plan);
+  bool connected_locked(const WorkerBootId& boot) const;
+  Result<void> publisher_refused_locked(const WorkerBootId& publisher, const WorkerBootId& owner) const;
+  void end_plans_locked(const NearMemoryTargetId& target);
+  void end_boot_locked(const WorkerBootId& boot);
   void rebuild_active_plans_locked();
 
+  mutable std::mutex save_mu_;  // one save at a time, taken before mu_: an older state never replaces a newer one
   mutable std::mutex mu_;
   RuntimeState st_;
 };

@@ -182,7 +182,9 @@ NMC_TEST(concurrent_plan_vs_evidence_update) {
   go.store(true);
   for (auto& th : threads) th.join();
   updater.join();
-  CHECK(plans_ok.load() >= 0);  // the run completed naturally and the invariants held
+  // The evidence stays current all the time, so every operation gets its one plan.
+  CHECK(plans_ok.load() == 6 * 200);
+  CHECK(ctx.c.state().active_plans.size() == 6u * 200u);
 }
 
 int main() { return tst::run_all(); }
